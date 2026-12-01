@@ -22,12 +22,16 @@ const old = 'http://127.0.0.1:40117';
 const current = 'http://[::1]:41227';
 const sessionKey = 'loki_device_session';
 const token = (letter) => letter.repeat(43);
+const origin = 'https://wallet.example';
+const lookup = `/api/members?signing_pubkey=${member.signing_pubkey}`;
+const connectCode = (lokisigner_url, fields = {}) => Buffer.from(JSON.stringify({ v: 1, coordinator: origin, slot: member.slot,
+  signing_pubkey: member.signing_pubkey, relay_pubkey: member.relay_pubkey, lokisigner_url, ...fields })).toString('base64url');
 
 function tabFixture(t, fakeFetch) {
   let active;
   const events = [];
   t.mock.method(globalThis, 'fetch', fakeFetch);
-  globalThis.window = { dispatchEvent: (event) => events.push(event.type) };
+  globalThis.window = { location: { origin }, dispatchEvent: (event) => events.push(event.type) };
   globalThis.sessionStorage = {
     getItem: (key) => active.get(key) ?? null,
     setItem: (key, value) => active.set(key, value),
@@ -46,13 +50,14 @@ function streamed(...parts) {
 }
 
 test('the real native login component chooses Connect for LokiSigner and paste for headless or older apps', () => {
-  const render = (row) => renderToStaticMarkup(createElement(NativeTabConnection, {
-    slot: row.slot, member: row, disabled: false, onBusy() {}, onConnected() {},
+  const render = (lokiSigner) => renderToStaticMarkup(createElement(NativeTabConnection, {
+    lokiSigner, slot: member.slot, disabled: false, onBusy() {}, onConnected() {},
   }));
-  const lokiSigner = render({ ...member, lokisigner_url: current });
+  const lokiSigner = render(true);
   assert.match(lokiSigner, /<button[^>]*>Connect LokiSigner<\/button>/);
-  assert.doesNotMatch(lokiSigner, /<input|Pair this tab/);
-  const headless = render(member);
+  assert.match(lokiSigner, /<input[^>]*aria-label="Browser connect code from Loki"/);
+  assert.doesNotMatch(lokiSigner, /type="password"|Pair this tab/);
+  const headless = render(false);
   assert.match(headless, /<input[^>]*type="password"/);
   assert.match(headless, /<button[^>]*>Pair this tab<\/button>/);
   assert.doesNotMatch(headless, /Connect LokiSigner/);
@@ -65,7 +70,7 @@ test('duplicating an approved tab copies the slot but needs its own Allow, and a
   const posts = [], progress = [], nativeCalls = [];
   const tab1 = new Map();
   const fixture = tabFixture(t, async (url, options = {}) => {
-    if (url === '/api/members?slot=7') {
+    if (url === lookup) {
       const endpoint = launch === 1 ? old : current;
       return Response.json({ slots: [{ ...member, lokisigner_url: endpoint }] });
     }
@@ -83,7 +88,7 @@ test('duplicating an approved tab copies the slot but needs its own Allow, and a
     assert.equal(options.headers['X-Loki-Token'], statusToken);
     return Response.json({ phase: 'home' });
   });
-  const connect = (wallet) => wallet.connectLokiSigner(member.slot, (event) => progress.push(event), new AbortController().signal);
+  const connect = (wallet) => wallet.connectLokiSigner(connectCode(launch === 1 ? old : current), (event) => progress.push(event), new AbortController().signal);
 
   fixture.use(tab1);
   const connecting = connect(first);
@@ -122,44 +127,57 @@ test('duplicating an approved tab copies the slot but needs its own Allow, and a
   assert.equal((await first.api('status')).phase, 'home');
 });
 
-test('a stale loopback port retries discovery; a foreign URL or a refused response cannot set a session', async (t) => {
+test('a connect code must match the roster and name a loopback LokiSigner; a refused response cannot set a session', async (t) => {
   const tab = new Map();
-  let endpoint = old, posts = 0;
+  let row = { ...member, lokisigner_url: current }, posts = 0, lookups = 0;
   const fixture = tabFixture(t, async (url) => {
-    if (url === '/api/members?slot=7') return Response.json({ slots: [{ ...member, lokisigner_url: endpoint }] });
+    if (url === lookup) { lookups++; return Response.json({ slots: row ? [row] : [] }); }
     posts++;
-    if (url === `${old}/api/connect`) { endpoint = current; throw new TypeError('connection refused'); }
     assert.equal(url, `${current}/api/connect`);
     return streamed('{"code":"061274"}\n', '{"refused":true}\n');
   });
   fixture.use(tab);
   const events = [];
-  const connect = () => connectLokiSigner(member.slot, (event) => events.push(event), new AbortController().signal);
-  await assert.rejects(connect(), /did not allow/);
+  const connect = (code) => connectLokiSigner(code, (event) => events.push(event), new AbortController().signal);
+  await assert.rejects(connect(connectCode(old)), /does not match the coordinator's roster/, 'a stale port is refused');
+  for (const changed of [{ ...member, slot: 8, lokisigner_url: current }, { ...member, relay_pubkey: '33'.repeat(32) }, null]) {
+    row = changed;
+    await assert.rejects(connect(connectCode(current)), /does not match the coordinator's roster/);
+  }
+  assert.equal(posts, 0);
+  row = { ...member, lokisigner_url: current };
+  events.length = 0;
+  await assert.rejects(connect(connectCode(current)), /did not allow/);
   assert.deepEqual(events, [{ phase: 'starting' }, { phase: 'compare', code: '061274' }]);
   assert.equal(hasLokiSignerSession(), false);
   assert.equal(tab.has(sessionKey), false);
-  assert.equal(posts, 2, 'an explicit refusal does not retry');
+  assert.equal(posts, 1, 'an explicit refusal does not retry');
 
+  lookups = 0;
   for (const invalid of ['http://example.com:41227', 'http://127.0.0.1:41227/', 'http://user@127.0.0.1:41227', 'http://[::1]:41227#x']) {
-    endpoint = invalid;
-    await assert.rejects(connect(), /valid LokiSigner loopback address/);
+    await assert.rejects(connect(connectCode(invalid)), /valid LokiSigner loopback address/);
   }
-  assert.equal(posts, 2, 'no invalid roster address is contacted');
+  for (const bad of ['', 'not a code!', connectCode(current, { v: 2 }), connectCode(current, { coordinator: 'https://other.example' }),
+    connectCode(current, { slot: 4294967296 }), connectCode(current, { signing_pubkey: 'AB'.repeat(32) }), connectCode(current, { extra: 1 }),
+    Buffer.from('[]').toString('base64url')]) {
+    await assert.rejects(connect(bad), /connect code/, bad);
+  }
+  assert.equal(lookups, 0, 'no invalid code reaches the coordinator');
+  assert.equal(posts, 1, 'no invalid code reaches a loopback address');
 });
 
 test('a forbidden or busy connect response is final and displays no comparison code', async (t) => {
   let status, posts = 0;
   const tab = new Map();
   tabFixture(t, async (url) => {
-    if (url === '/api/members?slot=7') return Response.json({ slots: [{ ...member, lokisigner_url: current }] });
+    if (url === lookup) return Response.json({ slots: [{ ...member, lokisigner_url: current }] });
     return ++posts === 1 ? new Response(null, { status }) : streamed('{"code":"061274"}\n', `{"token":"${token('a')}"}\n`);
   }).use(tab);
   for (const [reply, message] of [[403, /did not allow/], [429, /another connection request or waiting.*Refuse.*few seconds/]]) {
     status = reply;
     posts = 0;
     const events = [];
-    await assert.rejects(connectLokiSigner(member.slot, (event) => events.push(event), new AbortController().signal), message);
+    await assert.rejects(connectLokiSigner(connectCode(current), (event) => events.push(event), new AbortController().signal), message);
     assert.equal(posts, 1);
     assert.deepEqual(events, [{ phase: 'starting' }]);
     assert.equal(hasLokiSignerSession(), false);
@@ -173,14 +191,14 @@ test('startup retries stop after one minute and a new attempt can connect', { ti
   const tab = new Map();
   let ready = false, posts = 0;
   tabFixture(t, async (url) => {
-    if (url === '/api/members?slot=7') return Response.json({ slots: [{ ...member, lokisigner_url: current }] });
+    if (url === lookup) return Response.json({ slots: [{ ...member, lokisigner_url: current }] });
     if (ready) return streamed('{"code":"061274"}\n', `{"token":"${token('b')}"}\n`);
     const status = [undefined, 404, 405, 425][posts++ % 4];
     if (!status) throw new TypeError('network error');
     return new Response(null, { status });
   }).use(tab);
   const events = [];
-  const connect = () => wallet.connectLokiSigner(member.slot, (event) => events.push(event), new AbortController().signal);
+  const connect = () => wallet.connectLokiSigner(connectCode(current), (event) => events.push(event), new AbortController().signal);
   const stopped = assert.rejects(connect(), (error) => error instanceof wallet.LokiSignerStartupTimeout
     && /open and unlocked.*local network permission.*browser may block/.test(error.message));
   for (let n = 0; n < 40; n++) {
@@ -202,16 +220,16 @@ test('only a code followed by a token in a live request can persist a grant', as
   const code = '{"code":"061274"}\n';
   const grant = `{"token":"${token('c')}"}\n`;
   let frames = [grant, code];
-  tabFixture(t, async (url) => url === '/api/members?slot=7'
+  tabFixture(t, async (url) => url === lookup
     ? Response.json({ slots: [{ ...member, lokisigner_url: current }] })
     : streamed(...frames)).use(tab);
   const request = new AbortController();
-  await assert.rejects(connectLokiSigner(member.slot, () => {}, request.signal), /did not allow/);
+  await assert.rejects(connectLokiSigner(connectCode(current), () => {}, request.signal), /did not allow/);
   assert.equal(hasLokiSignerSession(), false);
   assert.equal(tab.size, 0);
 
   frames = [code, grant];
-  await assert.rejects(connectLokiSigner(member.slot, (event) => {
+  await assert.rejects(connectLokiSigner(connectCode(current), (event) => {
     if (event.phase === 'compare') request.abort();
   }, request.signal), { name: 'AbortError' });
   assert.equal(hasLokiSignerSession(), false);

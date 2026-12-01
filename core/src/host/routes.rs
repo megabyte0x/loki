@@ -281,6 +281,9 @@ async fn status(
                 if let (Some(active), Ok(pinned)) = (&st.config.registration, super::RegistrationConfig::resume(&session.data, false)) {
                     if active.coordinator == pinned.coordinator && active.slot == pinned.slot {
                         reply["paired_coordinator"] = json!(pinned.coordinator);
+                        if let Some(code) = st.registration.read().await.as_ref().and_then(|member| super::registration::connect_code(&pinned.coordinator, member)) {
+                            reply["connect_code"] = json!(code);
+                        }
                     }
                 }
             }

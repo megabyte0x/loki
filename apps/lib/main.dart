@@ -35,7 +35,7 @@ class _LokiAppState extends State<LokiApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-    title: 'LokiSigner',
+    title: 'Loki',
     debugShowCheckedModeBanner: false,
     theme: lokiTheme(false),
     darkTheme: lokiTheme(true),
@@ -114,7 +114,9 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       dataError,
       scanError,
       nativeStatus,
-      coordinator;
+      coordinator,
+      connectCode,
+      profileName;
   DateTime nextScan = DateTime.fromMillisecondsSinceEpoch(0);
   final verifyUntil = <String, DateTime>{};
   bool scanning = false, enteringLink = false;
@@ -131,6 +133,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
   };
   _Page page = _Page.vaults;
   _Page formBack = _Page.vaults;
+  final trail = <(_Page, String?)>[];
   ({Json vault, String attempt})? review;
 
   Json? get vault => vaults.where((v) => v['vault'] == vaultId).firstOrNull;
@@ -187,6 +190,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     generation++;
     open = false;
     page = _Page.vaults;
+    trail.clear();
     review = null;
     vaults = [];
     approvals = [];
@@ -195,7 +199,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     ceremony = {};
     recovery = {};
     balance = null;
-    vaultId = selection = dataError = scanError = coordinator = null;
+    vaultId = selection = dataError = scanError = coordinator = connectCode =
+        profileName = null;
     joinInvite = joinPrefill = null;
     pairingLink = '';
     enteringLink = false;
@@ -254,6 +259,11 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         loaded = open = true;
         loadError = null;
         coordinator = status['paired_coordinator'] as String?;
+        connectCode = status['connect_code'] as String?;
+        profileName = switch (status['profile']) {
+          {'name': final String name} when name.trim().isNotEmpty => name,
+          _ => null,
+        };
         vaults = list;
         vaultId ??=
             (list.where((v) => v['active'] == true).firstOrNull ??
@@ -387,7 +397,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       } else if (mounted && epoch == generation) {
         setState(
           () => scanError = touchId
-              ? 'Touch ID is needed to open this vault. LokiSigner will ask again.'
+              ? 'Touch ID is needed to open this vault. Loki will ask again.'
               : 'Balance could not sync. Retrying…',
         );
       }
@@ -433,6 +443,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     String? id,
     String? attempt,
     String? invite,
+    bool back = false,
   }) async {
     if (!mounted ||
         locking ||
@@ -457,6 +468,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       if (!mounted || locking || epoch != generation) return;
     }
     setState(() {
+      final from = (page, vaultId);
       generation++;
       actionError = dataError = null;
       review = null;
@@ -473,10 +485,37 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       if (invite != null) joinInvite = null;
       joinPrefill = invite;
       if (next == _Page.create || next == _Page.join) formSerial++;
+      if (!back && from != (next, vaultId)) {
+        trail.add(from);
+        if (trail.length > 30) trail.removeAt(0);
+      }
       page = next;
       selection = attempt;
     });
     unawaited(poll());
+  }
+
+  bool get canGoBack =>
+      open &&
+      (review != null ||
+          (page == _Page.history && selection != null) ||
+          page != _Page.vaults);
+
+  /// Header Back, Esc and Cmd-[: close a review or detail first, then return to the
+  /// previous page (All vaults when there is none).
+  void goBack() {
+    if (!canGoBack || busy || hideContent || nativePrompt == true) return;
+    if (review != null) {
+      unawaited(go(page, attempt: selection));
+    } else if (page == _Page.history && selection != null) {
+      setState(() => selection = null);
+    } else {
+      var (previous, id) = trail.isEmpty ? (_Page.vaults, null) : trail.removeLast();
+      if (id != null && !vaults.any((v) => v['vault'] == id)) {
+        (previous, id) = (_Page.vaults, null);
+      }
+      unawaited(go(previous, id: id, back: true));
+    }
   }
 
   Future<void> act(Future<void> Function() perform) async {
@@ -561,6 +600,29 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final fresh = profile['profile'] == 'fresh';
+    void back() {
+      if (open) {
+        goBack();
+      } else if (enteringLink && !busy) {
+        setState(() {
+          enteringLink = false;
+          pairingLink = '';
+          actionError = null;
+        });
+      }
+    }
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): back,
+        const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): back,
+      },
+      child: Focus(autofocus: true, child: scaffold(fresh)),
+    );
+  }
+
+  Widget scaffold(bool fresh) {
     final c = context.colors;
     final still =
         hideContent ||
@@ -568,7 +630,6 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         profile['reduce_motion'] == true ||
         page == _Page.send ||
         (page == _Page.history && selection != null);
-    final fresh = profile['profile'] == 'fresh';
     return Scaffold(
       body: Stack(
         fit: StackFit.expand,
@@ -631,7 +692,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  'Paired coordinator',
+                                  'Coordinator',
                                   style: lokiSans(10, color: c.muted),
                                 ),
                                 Text(
@@ -659,22 +720,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                       children: [
                         topBar(),
                         walletBody(child: fresh ? signerSetup() : locked()),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                'This Mac',
-                                style: lokiSans(10, color: c.muted),
-                              ),
-                              Text(
-                                'Testnet funds only',
-                                style: lokiSans(10, color: c.muted),
-                              ),
-                            ],
-                          ),
-                        ),
+                        const SizedBox(height: 12),
                       ],
                     ),
                   ),
@@ -702,16 +748,16 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     if (sync['last_error'] == null && witnessError is String) {
       text = sanitizeLine(witnessError);
     } else if (failing) {
-      text = 'Relay unreachable. Retrying…';
+      text = 'Can’t reach the coordinator. Retrying…';
     } else if (sync['in_progress'] == true && last == null) {
-      text = 'Syncing with the relay…';
+      text = 'Syncing with the coordinator…';
     } else if (last is int) {
       final age = DateTime.now().millisecondsSinceEpoch ~/ 1000 - last;
       text = age < 5
           ? 'Up to date'
           : 'Updated ${age < 60 ? '${age}s' : '${age ~/ 60} min'} ago';
     } else {
-      text = 'Syncing with the relay…';
+      text = 'Syncing with the coordinator…';
     }
     return Row(
       spacing: 6,
@@ -752,7 +798,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       child: SegmentedButton<ThemeMode>(
         showSelectedIcon: false,
         style: SegmentedButton.styleFrom(
-          textStyle: lokiSans(10),
+          textStyle: lokiMono(10),
           visualDensity: VisualDensity.compact,
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
@@ -771,7 +817,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
 
   Widget lockControl() => IconButton(
     onPressed: locking || (busy && !hideContent) ? null : lock,
-    tooltip: 'Lock signer',
+    tooltip: 'Lock Loki',
     icon: Icon(Icons.lock_outline, size: 15, color: context.colors.muted),
   );
 
@@ -782,6 +828,16 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          if (canGoBack)
+            IconButton(
+              tooltip: 'Back (Esc)',
+              onPressed:
+                  busy || hideContent || waitingForPreview || nativePrompt == true
+                  ? null
+                  : goBack,
+              icon: const Icon(Icons.arrow_back, size: 17),
+            ),
+          const Spacer(),
           if (nativePrompt != true) appearance(),
           Surface(
             radius: 14,
@@ -834,7 +890,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                     title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: lokiSans(12, weight: selected ? 600 : 500),
+                    style: lokiMono(12, weight: selected ? 600 : 500),
                   ),
                 ),
                 if (count > 0)
@@ -856,10 +912,13 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       ),
     );
     final systemGlass = profile['liquid_glass'] == true;
+    // Concentric with the window corner (~17 pt on macOS 26+, ~10 pt before); the
+    // traffic lights sit 12 pt inside this inset (MainFlutterWindow.sidebarInset).
+    final inset = systemGlass ? 8.0 : 4.0, radius = systemGlass ? 9.0 : 6.0;
     return Padding(
-      padding: const EdgeInsets.all(8),
+      padding: EdgeInsets.all(inset),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(17),
+        borderRadius: BorderRadius.circular(radius),
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -872,7 +931,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
               filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(17),
+                  borderRadius: BorderRadius.circular(radius),
                   border: Border.all(color: c.stroke),
                   gradient: systemGlass
                       ? null
@@ -917,24 +976,15 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               const SizedBox(height: 30),
                               if (setup) ...[
                                 caption('On this Mac'),
-                                nav(
-                                  'Signer setup',
-                                  Icons.laptop_mac,
-                                  fresh,
-                                  null,
-                                ),
-                                nav(
-                                  'Local profile',
-                                  Icons.lock_outline,
-                                  !fresh,
-                                  null,
-                                ),
-                                nav(
-                                  'Recovery',
-                                  Icons.key_outlined,
-                                  false,
-                                  null,
-                                ),
+                                if (fresh)
+                                  nav('Setup', Icons.laptop_mac, true, null)
+                                else
+                                  nav(
+                                    'Local profile',
+                                    Icons.lock_outline,
+                                    true,
+                                    null,
+                                  ),
                               ] else ...[
                                 caption('Workspace'),
                                 nav(
@@ -973,7 +1023,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                                     () => openVault(v),
                                   ),
                                 const SizedBox(height: 22),
-                                caption('Signer'),
+                                caption('On this Mac'),
                                 nav(
                                   'Vault addresses',
                                   Icons.qr_code,
@@ -1010,12 +1060,9 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  setup
-                                      ? 'LokiSigner'
-                                      : profile['slot'] == null
-                                      ? 'Member'
-                                      : 'Coordinator slot ${profile['slot']}',
+                                  setup ? 'Loki' : profileName ?? 'Loki',
                                   style: lokiSans(12, weight: 600),
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                                 Text(
                                   'This Mac',
@@ -1050,11 +1097,11 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         spacing: 14,
         children: [
           LokiHead(
-            'Signer setup',
-            enteringLink ? 'Enter coordinator address' : 'Set up your signer',
+            'Setup',
+            enteringLink ? 'Enter your coordinator' : 'Set up Loki on this Mac',
             enteringLink
-                ? 'Type the address of the coordinator you’re joining, for example loki.megabyte.sh. A pairing link from the wallet works too.'
-                : 'Pair a new signer with this Mac, or recover an existing signer.',
+                ? 'The server your group uses to find each other. A connection link from the wallet works too.'
+                : null,
           ),
           Surface(
             padding: const EdgeInsets.all(18),
@@ -1062,45 +1109,33 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: 12,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: LokiLabel(
-                        enteringLink ? 'Coordinator address' : 'Start on this Mac',
-                      ),
-                    ),
-                    if (enteringLink)
-                      Text('01 / 03', style: lokiMono(9, color: c.muted)),
-                  ],
-                ),
-                if (enteringLink)
-                  coordinatorAddressField()
-                else ...[
+                if (enteringLink) ...[
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Text('01 / 03', style: lokiMono(9, color: c.muted)),
+                  ),
+                  coordinatorAddressField(),
+                ] else ...[
                   Text(
-                    '01   Pair a new signer',
+                    '01   Connect to your coordinator',
                     style: lokiSans(14, weight: 600),
                   ),
                   Text(
-                    'Type your coordinator’s address, like loki.megabyte.sh.',
+                    'The server your group uses to find each other.',
                     style: lokiSans(12, color: c.muted),
                   ),
                   const Divider(),
                   Text(
-                    '02   Restore instead',
+                    '02   Restore from backup',
                     style: lokiSans(14, weight: 600),
                   ),
                   Text(
-                    'You’ll need 24 recovery words and the encrypted vault backup.',
+                    'You’ll need your 24 recovery words and your backup file.',
                     style: lokiSans(12, color: c.muted),
                   ),
                 ],
               ],
             ),
-          ),
-          Notice(
-            enteringLink
-                ? 'Next: LokiSigner asks the coordinator for a member slot, then shows you the coordinator and slot before anything is saved.'
-                : 'Adding or removing an enrolled fingerprint can make this Mac’s signer keys unusable. Keep your words and backup.',
           ),
           if (hasNativeFeedback) nativeFeedback(),
           if (actionError case final message? when message != nativeStatus)
@@ -1111,7 +1146,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
             spacing: 8,
             children: [
               ActionChipButton(
-                enteringLink ? 'Cancel' : 'Restore signer',
+                enteringLink ? 'Cancel' : 'Restore from backup',
                 enteringLink ? Icons.close : Icons.key_outlined,
                 busy
                     ? null
@@ -1124,7 +1159,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                     : () => act(api.restore),
               ),
               ActionChipButton(
-                enteringLink ? 'Continue' : 'Pair this Mac',
+                enteringLink ? 'Continue' : 'Connect',
                 Icons.arrow_forward,
                 busy || (enteringLink && pairingLink.trim().isEmpty)
                     ? null
@@ -1159,9 +1194,10 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     onFieldSubmitted: (_) {
       if (!busy && pairingLink.trim().isNotEmpty) submitCoordinatorAddress();
     },
-    decoration: const InputDecoration(
-      hintText: 'loki.megabyte.sh',
-      prefixIcon: Icon(Icons.dns_outlined, size: 17),
+    decoration: InputDecoration(
+      hintText: 'your-server.example',
+      hintStyle: lokiMono(13, color: context.colors.muted.withValues(alpha: .55)),
+      prefixIcon: const Icon(Icons.dns_outlined, size: 17),
     ),
   );
 
@@ -1179,7 +1215,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     spacing: 10,
     children: [
       const Notice(
-        'This Mac’s registration with the coordinator didn’t finish. Enter the coordinator address again, then your passphrase: LokiSigner first tries to finish with this profile, and asks for its slot again only if that has expired.',
+        'This Mac didn’t finish joining the coordinator. Enter the coordinator address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
       ),
       if (enteringLink) coordinatorAddressField(),
       Wrap(
@@ -1205,7 +1241,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                     }),
             ),
           ActionChipButton(
-            enteringLink ? 'Continue' : 'Pair again',
+            enteringLink ? 'Continue' : 'Connect again',
             Icons.arrow_forward,
             busy || (enteringLink && pairingLink.trim().isEmpty)
                 ? null
@@ -1240,15 +1276,15 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                 const SizedBox(height: 14),
                 Text(
                   !loaded
-                      ? 'Opening LokiSigner…'
+                      ? 'Opening Loki…'
                       : pairingPending
-                      ? 'Finish pairing'
-                      : 'Unlock your signer',
+                      ? 'Finish connecting'
+                      : 'Welcome back',
                   style: lokiSans(26, weight: 600, spacing: -1),
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Use your local profile passphrase to open LokiSigner on this Mac.',
+                  'Your vaults open after you unlock. Unlocking never approves a payment.',
                   style: lokiSans(13, color: c.muted),
                 ),
                 if (hasNativeFeedback) ...[
@@ -1265,26 +1301,14 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                   unfinishedPairing(),
                 ],
                 const SizedBox(height: 18),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        'Testnet only',
-                        style: lokiMono(9, color: c.muted),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      flex: 3,
-                      child: ActionChipButton(
-                        'Unlock signer',
-                        Icons.lock_open,
-                        busy || !loaded ? null : () => act(api.unlock),
-                        primary: true,
-                      ),
-                    ),
-                  ],
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ActionChipButton(
+                    'Unlock',
+                    Icons.lock_open,
+                    busy || !loaded ? null : () => act(api.unlock),
+                    primary: true,
+                  ),
                 ),
                 if (busy)
                   const Padding(
@@ -1448,7 +1472,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                 children: [
                   Text(
                     balance == null ? '—' : amountTaz(balance),
-                    style: lokiMono(40, bold: true, spacing: -2.7),
+                    style: lokiMono(40, weight: 600, spacing: -2.7),
                   ),
                   const SizedBox(width: 9),
                   Text('TAZ', style: lokiMono(16, color: c.muted)),
@@ -1605,7 +1629,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
           ),
           Text(
             '${amountTaz(p['amount_zat'])} TAZ',
-            style: lokiMono(13, bold: true, color: c.gold),
+            style: lokiMono(13, weight: 600, color: c.gold),
           ),
           const SizedBox(width: 15),
           ActionChipButton(
@@ -1622,10 +1646,28 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       const LokiHead(
-        'Signer',
+        'On this Mac',
         'Vault addresses',
         'Receive addresses are verified by this Mac before copying.',
       ),
+      if (connectCode case final code?) ...[
+        const SizedBox(height: 20),
+        Surface(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const LokiLabel('Browser connect code'),
+              const SizedBox(height: 8),
+              const Text(
+                'Paste this code in the wallet tab to connect it to this Mac. It holds no secrets.',
+              ),
+              const SizedBox(height: 12),
+              CopyButton('Copy connect code', code, 'Connect code copied'),
+            ],
+          ),
+        ),
+      ],
       const SizedBox(height: 20),
       Align(
         alignment: Alignment.centerLeft,
@@ -1660,7 +1702,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
               ] else
                 Text(
                   describeError(null, row['error'] as String?) ??
-                      'LokiSigner could not verify the receive address.',
+                      'Loki could not verify the receive address.',
                 ),
             ],
           ),
@@ -1675,7 +1717,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const LokiHead(
-          'Signer',
+          'On this Mac',
           'Recovery',
           'Keep each vault’s encrypted backup separate from your recovery words.',
         ),

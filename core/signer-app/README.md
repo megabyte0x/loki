@@ -14,7 +14,7 @@ open core/signer-app/out/LokiSigner.app
 ```
 
 The embedded app (the Flutter Runner, see [`apps/macos`](../../apps/macos/README.md)) pairs
-by address: choose **Pair this Mac**, type the coordinator address (for example
+by address: choose **Connect**, type the coordinator address (for example
 `loki.megabyte.sh`), then review the coordinator and slot, the configuration, your passphrase
 and Touch ID. LokiSigner asks `POST /api/members/pairing` for the link itself and checks that it
 names the typed origin and the reserved slot. If the reservation expires before registration
@@ -32,9 +32,9 @@ The standalone app and the wallet still work with links. On the wallet's sign-in
 1. **Pair a new native signer**: choose **Get a pairing link**. The wallet shows the reserved
    slot, the time left on the link, an **Open LokiSigner** button and **Copy link** (to open
    it on the member's Mac yourself). LokiSigner then asks, in this order:
-   - On first launch, LokiSigner checks that Touch ID is available, enrolled and not locked out.
-     Setup stops if it isn't ready. Read the fingerprint-change warning and choose **Pair a new
-     signer** (or see restore below if this is a replacement Mac).
+   - On first launch, LokiSigner checks that Touch ID or the Mac password can be used.
+     Setup stops if neither can. Choose **Pair a new signer** (or see restore below if this is
+     a replacement Mac).
    - "Pair this device with slot N?" with the coordinator origin. Choose **Continue** only if
      it is the wallet's address.
    - "Pair this device with slot N?" again, with the network and endpoints that coordinator
@@ -96,17 +96,18 @@ written during restore staging. Without that marker, a missing device key may be
 only if the saved coordinator's roster can be read and does not list this profile’s identity.
 An unreadable roster does not authorize key creation.
 
-New Secure Enclave keys record the public LocalAuthentication enrolment state in a
-`biometry-state` file beside the corresponding sealed data. LokiSigner uses a change in that
-state to distinguish a fingerprint change from a failed match; it never stores fingerprints.
+New Secure Enclave keys unlock with Touch ID or the Mac password (`.userPresence`), so they
+work with the lid closed, without a Touch ID keyboard and after fingerprint changes. Older
+profiles keep their Touch ID-only key; their `biometry-state` file still tells a fingerprint
+change from a failed match.
 When setup reuses a key left by an interrupted attempt, it verifies one private-key use
 before sealing new data under that key.
 
-`NativeSigner.start` checks Touch ID once when it sees a fresh profile, before pairing or
+`NativeSigner.start` checks Touch ID or the Mac password once when it sees a fresh profile, before pairing or
 first-run recovery asks for a passphrase or words. **Restore a vault…** checks it before
 collecting words in an unlocked profile. Neither check runs in `serve` or the headless binary.
 
-Adding or removing a fingerprint invalidates this Mac's signer keys. Copying a profile to
+Adding or removing a fingerprint invalidates only an older profile's keys. Copying a profile to
 another Mac does not copy its keys. LokiSigner does not create a replacement when opening
 sealed data. If you only moved an older profile that uses path-based tags on the same Mac,
 putting the folder back at its original path can recover access. A cancelled Touch ID prompt
@@ -119,16 +120,21 @@ does not invalidate the key.
 | Old | Old | Paste the private link displayed by LokiSigner. |
 | New | Old | The wallet still offers the paste flow for an older app. |
 | Old | New | First pairing shows a refusal; a saved profile opens with a registration warning and retries. The old wallet offers only paste, and the new app has no link to paste. |
-| New | New | Select the member slot, choose **Connect LokiSigner**, and compare the code before allowing. |
+| New | New | In LokiSigner choose **Status…** → **Copy Browser Connect Code**, paste it in the wallet, choose **Connect LokiSigner**, and compare the code before allowing. |
+
+A LokiSigner built before the browser connect code cannot connect a tab to the new wallet;
+update it.
 
 `loki_member_app` and `LokiSigner serve` still use their printed pairing link. Once a new
 LokiSigner has registered, **do not roll back the coordinator** without removing the roster
 rows containing `lokisigner_url`. The old coordinator rejects those rows as an “unexpected
 registration field,” breaking `/api/members` for everyone, not just those slots.
 
-The signed `lokisigner_url` roster field tells everyone who can read `/api/members` that the
-slot uses LokiSigner and which local port it currently listens on. The field is separate
-from the peer endpoint and contains no tab token. If your browser allows local network
+The signed `lokisigner_url` roster field is no longer visible to every reader: `/api/members`
+returns a row only to a lookup by its signing key, or the full roster to the operator's
+`LOKI_ROSTER_TOKEN`. The wallet learns the port from the browser connect code you paste,
+base64url JSON `{v:1, coordinator, slot, signing_pubkey, relay_pubkey, lokisigner_url}`,
+which holds no secrets. The field is separate from the peer endpoint and contains no tab token. If your browser allows local network
 requests, another website may be able to tell that LokiSigner is running. Four ceremony
 routes accept requests from other origins so browser signers can join a vault, but require
 a valid invite to take part. Their replies can also reveal whether the profile is locked.
@@ -396,7 +402,7 @@ writes the profile only through the resolved path, so moving a symlink can't red
 
 - **After each unlock** LokiSigner asks the paired coordinator once, in the background, for its
   current `/api/signer-config`. A failed request is only logged; signing continues.
-- **A different pair** opens "The coordinator changed its nonce witnesses" with the saved and
+- **A different pair** opens "Your coordinator changed its witnesses" with the saved and
   new fingerprints (short form, full value selectable). **Keep current witnesses** is the
   default and the Escape action and changes nothing; the screen may appear again after a later
   unlock. Like a payment request, it never activates the app and waits for the member to focus it.

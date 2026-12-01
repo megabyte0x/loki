@@ -90,7 +90,7 @@ pub(crate) fn run_native(
         let answer = roster_confirmation(summary);
         if *roster_stop.borrow() { super::RosterAnswer::NoAnswer } else { answer }
     });
-    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation),
+    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation), None,
         fetched, false, Some(stop), connect, |state| NativeScope::install(state, Some(notice)))
 }
 
@@ -237,6 +237,9 @@ pub(crate) fn status(data: &Path, development_http: bool) -> Value {
         let state = &member.state;
         let has_session = state.session.blocking_read().is_some();
         let registered_slot = state.registration.blocking_read().as_ref().map(|r| r.slot);
+        let registration = state.config.registration.as_ref();
+        let connect_code = state.registration.blocking_read().as_ref()
+            .zip(registration).and_then(|(member, r)| super::registration::connect_code(&r.coordinator, member));
         let active = !state.is_stopping();
         let unlocked = has_session && active;
         let count = if unlocked { state.wallet_tabs.as_ref().map_or(0, |tabs| tabs.count()) } else { 0 };
@@ -250,9 +253,9 @@ pub(crate) fn status(data: &Path, development_http: bool) -> Value {
                 Err(_) => None,
             }
         }).flatten();
-        let registration = state.config.registration.as_ref();
         Ok(json!({
             "unlocked": unlocked, "registered": active && registered_slot.is_some(), "wallet_tabs": count, "vaults": vaults,
+            "connect_code": if unlocked { connect_code } else { None },
             "coordinator": registration.map(|r| &r.coordinator),
             "slot": registered_slot.or_else(|| registration.and_then(|r| r.slot)),
         }))

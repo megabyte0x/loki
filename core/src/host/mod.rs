@@ -110,6 +110,68 @@ pub enum RosterAnswer {
 pub type LocalRosterConfirmation = std::sync::Arc<dyn Fn(&str) -> RosterAnswer + Send + Sync>;
 
 fn terminal_roster_confirmation(summary: &str) -> RosterAnswer {
+    let ask = || -> Option<RosterAnswer> {
+        let facts: serde_json::Value = serde_json::from_str(summary).ok()?;
+        let code = facts["roster_code"].as_str()?;
+        let answer = terminal_answer(&format!("\nLokiSigner — compare the roster on every signer's trusted screen or terminal.\n{summary}\nType the exact roster code if all codes match, or 'differ' if they do not:"))?;
+        match answer.as_str() {
+            text if text == code => Some(RosterAnswer::Match),
+            "differ" => Some(RosterAnswer::Differ),
+            _ => None,
+        }
+    };
+    ask().unwrap_or(RosterAnswer::NoAnswer)
+}
+
+/// Asked once per request from another member: approve, decline, or (`Timeout`) leave it pending.
+pub type LocalProposal = std::sync::Arc<dyn Fn(&str) -> ApprovalAnswer + Send + Sync>;
+
+fn terminal_proposal(summary: &str) -> ApprovalAnswer {
+    let Ok(facts) = serde_json::from_str::<serde_json::Value>(summary) else { return ApprovalAnswer::Timeout };
+    let Some(prompt) = proposal_prompt(&facts) else { return ApprovalAnswer::Timeout };
+    terminal_answer(&prompt).and_then(|answer| approval_answer(&answer, &facts)).unwrap_or(ApprovalAnswer::Timeout)
+}
+
+fn proposal_prompt(facts: &serde_json::Value) -> Option<String> {
+    let zat = |name: &str| facts[name].as_u64();
+    let replaces = facts["replaces"].as_str().map_or(String::new(), |attempt| format!("Replaces request: {attempt}\n"));
+    Some(format!(
+        "\nLokiSigner — member {} requests a payment.\nVault: {}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis\nChange: {} zatoshis\nMemo: {:?}\nApprovals: {} of {} needed\n{replaces}Type the amount in zatoshis exactly as shown to approve, 'refuse' to decline, or nothing to decide later:",
+        facts["proposer"].as_u64()?, facts["vault_name"].as_str()?, facts["recipient"].as_str()?,
+        zat("amount_zat")?, zat("fee_zat")?, zat("change_zat")?, facts["memo"].as_str()?,
+        facts["approvals"].as_u64()?, facts["threshold"].as_u64()?,
+    ))
+}
+
+fn terminal_approval(summary: &str, _: &ApprovalAttempt) -> ApprovalAnswer {
+    let Ok(facts) = serde_json::from_str::<serde_json::Value>(summary) else { return ApprovalAnswer::Refuse };
+    let Some(prompt) = approval_prompt(&facts) else { return ApprovalAnswer::Refuse };
+    terminal_answer(&prompt).map_or(ApprovalAnswer::Timeout, |answer| approval_answer(&answer, &facts).unwrap_or(ApprovalAnswer::Refuse))
+}
+
+fn approval_prompt(facts: &serde_json::Value) -> Option<String> {
+    let zat = |name: &str| facts[name].as_u64();
+    let vault = facts["vault_name"].as_str().or(facts["vault"].as_str())?;
+    Some(format!(
+        "\nLokiSigner — approve this payment?\nVault: {vault}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis ({})\nChange: {} zatoshis\nMemo: {:?}\nNetwork: {}\nType the amount in zatoshis exactly as shown to approve, or 'refuse':",
+        facts["recipient"].as_str()?, zat("amount_zat")?, zat("fee_zat")?,
+        if facts["fee_verified"] == true { "verified" } else { "NOT verified" },
+        zat("change_zat")?, facts["memo"].as_str()?, facts["network"].as_str()?,
+    ))
+}
+
+/// Only the exact amount in zatoshis approves and only `refuse` refuses; anything else is no answer.
+fn approval_answer(answer: &str, facts: &serde_json::Value) -> Option<ApprovalAnswer> {
+    match facts["amount_zat"].as_u64() {
+        Some(amount) if answer == amount.to_string() => Some(ApprovalAnswer::Approve),
+        _ if answer == "refuse" => Some(ApprovalAnswer::Refuse),
+        _ => None,
+    }
+}
+
+/// Asks on the controlling terminal while this process is in its foreground, in line mode.
+/// `None` without such a terminal, after 120 seconds, or when the process leaves the foreground.
+fn terminal_answer(prompt: &str) -> Option<String> {
     #[cfg(unix)]
     {
         use rustix::{
@@ -117,32 +179,25 @@ fn terminal_roster_confirmation(summary: &str) -> RosterAnswer {
             termios::{tcflush, tcgetattr, tcgetpgrp, LocalModes, QueueSelector},
         };
         use std::io::{BufRead, Read, Write};
-        let ask = || -> Option<RosterAnswer> {
-            let facts: serde_json::Value = serde_json::from_str(summary).ok()?;
-            let code = facts["roster_code"].as_str()?;
-            let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
-            if tcgetpgrp(&tty).ok()? != getpgrp()
-                || !tcgetattr(&tty).ok()?.local_modes.contains(LocalModes::ICANON) { return None; }
-            tcflush(&tty, QueueSelector::IFlush).ok()?;
-            writeln!(tty, "\nLokiSigner — compare the roster on every signer's trusted screen or terminal.\n{summary}\nType the exact roster code if all codes match, or 'differ' if they do not:").ok()?;
-            let mut fds = [PollFd::new(&tty, PollFlags::IN)];
-            if poll(&mut fds, Some(&Timespec { tv_sec: 120, tv_nsec: 0 })).ok()? == 0 ||
-                !fds[0].revents().contains(PollFlags::IN) || tcgetpgrp(&tty).ok()? != getpgrp() {
-                return None;
-            }
-            let mut answer = String::new();
-            std::io::BufReader::new(tty.take(64)).read_line(&mut answer).ok()?;
-            if !answer.ends_with('\n') { return None; }
-            match answer.trim() {
-                text if text == code => Some(RosterAnswer::Match),
-                "differ" => Some(RosterAnswer::Differ),
-                _ => None,
-            }
-        };
-        ask().unwrap_or(RosterAnswer::NoAnswer)
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_prompt_at_a_time = ASKING.lock().ok()?;
+        let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+        if tcgetpgrp(&tty).ok()? != getpgrp()
+            || !tcgetattr(&tty).ok()?.local_modes.contains(LocalModes::ICANON) { return None; }
+        tcflush(&tty, QueueSelector::IFlush).ok()?;
+        writeln!(tty, "{prompt}").ok()?;
+        let mut fds = [PollFd::new(&tty, PollFlags::IN)];
+        if poll(&mut fds, Some(&Timespec { tv_sec: 120, tv_nsec: 0 })).ok()? == 0 ||
+            !fds[0].revents().contains(PollFlags::IN) || tcgetpgrp(&tty).ok()? != getpgrp() {
+            return None;
+        }
+        let mut answer = String::new();
+        std::io::BufReader::new(tty.take(64)).read_line(&mut answer).ok()?;
+        if !answer.ends_with('\n') { return None; }
+        Some(answer.trim().to_owned())
     }
     #[cfg(not(unix))]
-    { let _ = summary; RosterAnswer::NoAnswer }
+    { let _ = prompt; None }
 }
 
 pub(crate) const HIDDEN_VAULT_NAME: &str = "Name hidden (unsupported characters)";
@@ -327,12 +382,19 @@ fn parse_config(args: &[String], native: bool) -> Result<Config, String> {
 }
 
 pub fn run(config: Config) -> Result<(), String> {
-    run_headless(config, None, false)
+    let confirm = std::sync::Arc::new(terminal_roster_confirmation);
+    run_local_with(config, None, None, None, Some(confirm), None, None, false, None, None, |_| Ok(()))
 }
 
+/// Without `approval` (the test-only file approval) both a member's answer to a request and the
+/// signer's own approval are asked on the controlling terminal.
 pub fn run_headless(config: Config, approval: Option<LocalApproval>, pairing_stdout: bool) -> Result<(), String> {
     let confirm = std::sync::Arc::new(terminal_roster_confirmation);
-    run_local_with(config, None, None, approval, Some(confirm), None, pairing_stdout, None, None, |_| Ok(()))
+    let (approval, proposals): (LocalApproval, Option<LocalProposal>) = match approval {
+        Some(approval) => (approval, None),
+        None => (std::sync::Arc::new(terminal_approval), Some(std::sync::Arc::new(terminal_proposal))),
+    };
+    run_local_with(config, None, None, Some(approval), Some(confirm), proposals, None, pairing_stdout, None, None, |_| Ok(()))
 }
 
 pub fn run_local(
@@ -342,7 +404,7 @@ pub fn run_local(
     approval: Option<LocalApproval>,
     fetched: Option<FetchedConfig>,
 ) -> Result<(), String> {
-    run_local_with(config, pass, notice, approval, None, fetched, false, None, None, |_| Ok(()))
+    run_local_with(config, pass, notice, approval, None, None, fetched, false, None, None, |_| Ok(()))
 }
 
 fn run_local_with<G>(
@@ -351,6 +413,7 @@ fn run_local_with<G>(
     notice: Option<LocalNotice>,
     approval: Option<LocalApproval>,
     roster_confirmation: Option<LocalRosterConfirmation>,
+    proposals: Option<LocalProposal>,
     fetched: Option<FetchedConfig>,
     pairing_stdout: bool,
     stopping: Option<tokio::sync::watch::Sender<bool>>,
@@ -393,7 +456,7 @@ fn run_local_with<G>(
             Ok::<_, &str>(connect::WalletTabs::new(endpoint, registration.coordinator.clone(), ask))
         }).transpose()?;
         let native = stopping.is_some();
-        let state = std::sync::Arc::new(state::AppState { approval, notice: notice.clone(), roster_confirmation,
+        let state = std::sync::Arc::new(state::AppState { approval, notice: notice.clone(), roster_confirmation, proposals,
             fetched_config: fetched, wallet_tabs, stopping: stopping.unwrap_or_else(|| tokio::sync::watch::Sender::new(false)),
             ..state::AppState::new(config) });
         scope = Some(on_start(&state)?);
@@ -519,6 +582,52 @@ mod tests {
         ] {
             assert_eq!(super::vault_label(&hidden), super::HIDDEN_VAULT_NAME, "{hidden:?}");
         }
+    }
+
+    #[test]
+    fn a_terminal_approval_shows_the_payment_and_approves_only_its_exact_amount() {
+        let facts = serde_json::json!({
+            "recipient": "utest1abc", "amount_zat": 40_000_000u64, "fee_zat": 15_000, "fee_verified": true,
+            "change_zat": 5, "memo": "rent\nAmount: 1 ZEC", "network": "testnet", "vault": "01".repeat(32),
+        });
+        let prompt = super::approval_prompt(&facts).unwrap();
+        for shown in [format!("Vault: {}", "01".repeat(32)).as_str(), "Recipient: utest1abc", "Amount: 40000000 zatoshis",
+            "Fee: 15000 zatoshis (verified)", "Change: 5 zatoshis", "Memo: \"rent\\nAmount: 1 ZEC\"", "Network: testnet"] {
+            assert!(prompt.lines().any(|line| line == shown), "{shown:?} in {prompt}");
+        }
+        let mut named = facts.clone();
+        named["vault_name"] = "Household".into();
+        named["fee_verified"] = false.into();
+        let named = super::approval_prompt(&named).unwrap();
+        assert!(named.contains("Vault: Household\n") && named.contains("(NOT verified)"));
+        assert!(super::approval_prompt(&serde_json::json!({ "sighash": "aa" })).is_none(), "an incomplete summary asks nothing");
+
+        let answer = |text| super::approval_answer(text, &facts);
+        assert!(matches!(answer("40000000"), Some(ApprovalAnswer::Approve)));
+        assert!(matches!(answer("refuse"), Some(ApprovalAnswer::Refuse)));
+        for unanswered in ["", "approve", "yes", "40000001", "4000000", "40,000,000", "0.4", "Refuse"] {
+            assert!(answer(unanswered).is_none(), "{unanswered:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_request_shows_its_terms_and_only_an_exact_answer_decides_it() {
+        let facts = serde_json::json!({
+            "vault_name": "Household", "proposer": 1, "recipient": "utest1abc", "amount_zat": 40_000_000u64,
+            "fee_zat": 15_000, "change_zat": 5, "memo": "rent\nAmount: 1 ZEC", "approvals": 1, "threshold": 2, "replaces": null,
+        });
+        let prompt = super::proposal_prompt(&facts).unwrap();
+        for shown in ["LokiSigner — member 1 requests a payment.", "Vault: Household", "Recipient: utest1abc",
+            "Amount: 40000000 zatoshis", "Fee: 15000 zatoshis", "Change: 5 zatoshis", "Memo: \"rent\\nAmount: 1 ZEC\"",
+            "Approvals: 1 of 2 needed"] {
+            assert!(prompt.lines().any(|line| line == shown), "{shown:?} in {prompt}");
+        }
+        assert!(!prompt.contains("Replaces"));
+        let mut replacing = facts.clone();
+        replacing["replaces"] = "ab".repeat(32).into();
+        assert!(super::proposal_prompt(&replacing).unwrap().contains(&format!("\nReplaces request: {}\n", "ab".repeat(32))));
+        assert!(super::proposal_prompt(&serde_json::json!({ "amount_zat": 1 })).is_none(), "an incomplete request asks nothing");
+        assert!(matches!(super::terminal_proposal("not json"), ApprovalAnswer::Timeout), "an unreadable request stays pending");
     }
 
     #[test]

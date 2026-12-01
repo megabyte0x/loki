@@ -68,7 +68,7 @@ echo "=============================================================="
 echo "coordinator LIVE:  $coordinator"
 echo "join URL (open in a browser): $coordinator"
 echo "run a member:  communication/deploy/run-member.sh $coordinator <slot>"
-echo "roster:        $coordinator/api/members"
+echo "roster:        private; set LOKI_ROSTER_TOKEN on the coordinator to read it"
 echo "=============================================================="
 trap - EXIT INT TERM
 echo "stack still running; stop with: kill \$(cat $root/pids)"

@@ -425,10 +425,12 @@ pub struct AppState {
     pub(super) control_stash: std::sync::Mutex<Vec<super::payment::Stashed>>,
     pub active_dkgs: std::sync::Mutex<BTreeSet<String>>,
     pub(super) join_relay: std::sync::atomic::AtomicBool,
+    pub(super) control_watch: std::sync::atomic::AtomicBool,
     pub(super) device_auth: std::sync::Mutex<Option<super::device::DeviceState>>,
     pub approval: Option<super::LocalApproval>,
     pub(super) notice: Option<super::LocalNotice>,
     pub roster_confirmation: Option<super::LocalRosterConfirmation>,
+    pub(super) proposals: Option<super::LocalProposal>,
     pub(super) roster_asking: std::sync::Mutex<Option<String>>,
     pub(super) roster_refused: std::sync::Mutex<BTreeSet<String>>,
     pub(super) wallet_tabs: Option<super::connect::WalletTabs>,
@@ -471,10 +473,12 @@ impl AppState {
             control_stash: std::sync::Mutex::new(Vec::new()),
             active_dkgs: std::sync::Mutex::new(BTreeSet::new()),
             join_relay: std::sync::atomic::AtomicBool::new(false),
+            control_watch: std::sync::atomic::AtomicBool::new(false),
             device_auth: std::sync::Mutex::new(None),
             approval: None,
             notice: None,
             roster_confirmation: None,
+            proposals: None,
             roster_asking: std::sync::Mutex::new(None),
             roster_refused: std::sync::Mutex::new(BTreeSet::new()),
             wallet_tabs: None,
@@ -506,6 +510,7 @@ impl AppState {
         if waiting {
             super::ceremony::spawn_join_relay(self);
         }
+        super::payment::spawn_control_watch(self);
         true
     }
 

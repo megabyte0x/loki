@@ -22,10 +22,13 @@ const nonceWitnesses = process.env.LOKI_NONCE_WITNESSES
     }))
   : [];
 
-const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".woff2": "font/woff2" };
 const bundle = new Map();
 for (const name of ["signer.html", "signer-page.js", "signer-page.css", "signer-worker.js", "lightwalletd.js", "control-inbox.js", "vault-list.js", "storage-guard.js"]) {
   bundle.set(`/${name}`, readFileSync(join(here, name)));
+}
+for (const name of readdirSync(join(here, "fonts")).filter((n) => n.endsWith(".woff2"))) {
+  bundle.set(`/fonts/${name}`, readFileSync(join(here, "fonts", name)));
 }
 const transportPkg = resolve(here, "../wasm-transport/pkg");
 for (const [prefix, dir] of [["/pkg/", resolve(here, "pkg")], ...(existsSync(transportPkg) ? [["/wasm-transport/pkg/", transportPkg]] : [])]) {
@@ -54,6 +57,7 @@ const csp = [
   "default-src 'none'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self'",
+  "font-src 'self'",
   `connect-src 'self' ${frostdUrl ? new URL(frostdUrl).origin : ""} ${nonceWitnesses.map((w) => new URL(w.endpoint).origin).join(" ")} ${lightwalletdGrpcWebUrl ? new URL(lightwalletdGrpcWebUrl).origin : ""} ${ceremonyOrigins}`.replace(/\s+/g, " ").trim(),
   "img-src 'self'",
   "base-uri 'none'",

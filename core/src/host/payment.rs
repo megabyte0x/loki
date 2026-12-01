@@ -1096,6 +1096,9 @@ fn apply_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault,
 ) -> Result<(), String> {
     // Acknowledged only after every notice in this pass is durably applied.
     let mut acks = BTreeMap::new();
+    // A proposer re-sends its notice while it waits, so a member back from a lock can drain
+    // hundreds of copies at once; log each (attempt, kind, member) once per pass.
+    let mut logged = std::collections::HashSet::new();
     for ControlBatch { session, proposer, messages } in batches {
         if st.is_stopping() { return Err("profile is locked".into()); }
         for pending in messages {
@@ -1133,7 +1136,9 @@ fn apply_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault,
                 continue;
             }
             if let Some(kind @ ("intent" | "approval" | "start" | "failed" | "cancelled" | "signed" | "broadcast" | "confirmed" | "seen")) = body["kind"].as_str() {
-                eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+                if logged.insert((incoming.attempt.clone(), kind.to_owned(), peer.id)) {
+                    eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+                }
             }
             if let Some(notice) = body["kind"].as_str().filter(|kind| final_notice(kind).is_some()) {
                 if peer.id == proposer && v.slot != proposer {
@@ -1613,23 +1618,28 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
 pub(super) async fn review(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&st, &data, &pass, &vault)?;
-        let mut p = discover(&st, &data, &pass, &vault, &attempt, &v)?;
-        if p.phase != "signing" || p.session_id.is_none() || p.control_session_id.is_none() || p.error.is_some() { return Err("payment is not signing".into()); }
-        check_intent(&p, &v)?;
-        if p.approval_requested { return Err("payment approval already requested".into()); }
-        if !p.signers.is_empty() && !p.signers.contains(&v.slot) { return Err(ENOUGH_APPROVED.into()); }
-        if p.review_token.is_none() {
-            let mut token = [0u8; 32]; OsRng.fill_bytes(&mut token);
-            p.review_token = Some(hex::encode(token));
-            save_payment(&data, &pass, &p)?;
-        }
-        let replaces = p.replaces.as_ref().map(|r| {
-            let old = read_payment(&data, &pass, &vault, &r.attempt).ok();
-            json!({"attempt":r.attempt,"cancel":r.cancel,"phase":old.as_ref().map(|o| o.phase.clone()),"recipient":old.as_ref().map(|o| o.recipient.clone()),"amount_zat":old.as_ref().map(|o| o.amount_zat.to_string())})
-        });
-        Ok(json!({"review_token":p.review_token,"intent_hash":intent_hash(&p),"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"fee_zat":p.fee_zat.to_string(),"change_zat":p.change_zat.to_string(),"memo":p.memo,"replaces":replaces}))
+        review_payment(&st, &data, &pass, &vault, &attempt)
     }).await
+}
+
+/// Called with `st.payment` held.
+fn review_payment(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &str) -> Result<Value, String> {
+    let v = load_vault(st, data, pass, vault)?;
+    let mut p = discover(st, data, pass, vault, attempt, &v)?;
+    if p.phase != "signing" || p.session_id.is_none() || p.control_session_id.is_none() || p.error.is_some() { return Err("payment is not signing".into()); }
+    check_intent(&p, &v)?;
+    if p.approval_requested { return Err("payment approval already requested".into()); }
+    if !p.signers.is_empty() && !p.signers.contains(&v.slot) { return Err(ENOUGH_APPROVED.into()); }
+    if p.review_token.is_none() {
+        let mut token = [0u8; 32]; OsRng.fill_bytes(&mut token);
+        p.review_token = Some(hex::encode(token));
+        save_payment(data, pass, &p)?;
+    }
+    let replaces = p.replaces.as_ref().map(|r| {
+        let old = read_payment(data, pass, vault, &r.attempt).ok();
+        json!({"attempt":r.attempt,"cancel":r.cancel,"phase":old.as_ref().map(|o| o.phase.clone()),"recipient":old.as_ref().map(|o| o.recipient.clone()),"amount_zat":old.as_ref().map(|o| o.amount_zat.to_string())})
+    });
+    Ok(json!({"review_token":p.review_token,"intent_hash":intent_hash(&p),"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"fee_zat":p.fee_zat.to_string(),"change_zat":p.change_zat.to_string(),"memo":p.memo,"replaces":replaces}))
 }
 
 pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
@@ -1637,34 +1647,35 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
         Ok(x) => x,
         Err(e) => return e,
     };
-    blocking(move || {
-        let guard = st.payment.lock().map_err(|e| e.to_string())?;
-        let (vault, attempt) = pair(&body)?;
-        let mut p = read_payment(&data, &pass, &vault, &attempt)?;
-        if p.phase != "signing"
-            || p.error.is_some()
-            || p.control_session_id.is_none()
-            || p.approval_requested
-            || p.review_token.is_none()
-            || p.review_token.as_deref() != body["review_token"].as_str()
-            || body["intent_hash"].as_str() != Some(intent_hash(&p).as_str())
-        {
-            return Err(REPEATED_APPROVAL.into());
-        }
-        let (v, opened) = load_vault_for_approval(&st, &data, &pass, &p)?;
-        check_intent(&p, &v)?;
-        if !p.signers.is_empty() && !p.signers.contains(&v.slot) {
-            return Err(ENOUGH_APPROVED.into());
-        }
-        record_consent(&data, &pass, &p)?;
-        p.approval_requested = true;
-        record_approval(&mut p, v.slot);
-        p.review_token = None;
-        save_payment(&data, &pass, &p)?;
-        ensure_worker_with_signer(&st, &data, &pass, &vault, &attempt, v.slot, opened, guard)?;
-        Ok(json!({"phase":"signing"}))
-    })
-    .await
+    blocking(move || approve_payment(&st, &data, &pass, &body)).await
+}
+
+fn approve_payment(st: &Shared, data: &Path, pass: &str, body: &Value) -> Result<Value, String> {
+    let guard = st.payment.lock().map_err(|e| e.to_string())?;
+    let (vault, attempt) = pair(body)?;
+    let mut p = read_payment(data, pass, &vault, &attempt)?;
+    if p.phase != "signing"
+        || p.error.is_some()
+        || p.control_session_id.is_none()
+        || p.approval_requested
+        || p.review_token.is_none()
+        || p.review_token.as_deref() != body["review_token"].as_str()
+        || body["intent_hash"].as_str() != Some(intent_hash(&p).as_str())
+    {
+        return Err(REPEATED_APPROVAL.into());
+    }
+    let (v, opened) = load_vault_for_approval(st, data, pass, &p)?;
+    check_intent(&p, &v)?;
+    if !p.signers.is_empty() && !p.signers.contains(&v.slot) {
+        return Err(ENOUGH_APPROVED.into());
+    }
+    record_consent(data, pass, &p)?;
+    p.approval_requested = true;
+    record_approval(&mut p, v.slot);
+    p.review_token = None;
+    save_payment(data, pass, &p)?;
+    ensure_worker_with_signer(st, data, pass, &vault, &attempt, v.slot, opened, guard)?;
+    Ok(json!({"phase":"signing"}))
 }
 
 fn load_vault_for_approval(
@@ -2833,6 +2844,88 @@ fn watch_control(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<()
     Ok(())
 }
 
+/// A headless member has no UI polling `/api/pending`, so while it is unlocked this starts
+/// [`watch_control`] for every active vault, including vaults joined after unlock.
+pub(super) fn spawn_control_watch(st: &Shared) {
+    if st.config.native || st.control_watch.swap(true, Ordering::SeqCst) { return; }
+    let weak = Arc::downgrade(st);
+    tokio::spawn(async move {
+        while let Some(st) = weak.upgrade() {
+            let session = st.session.read().await.as_ref().map(|s| (s.data.clone(), s.passphrase.clone()));
+            let Some((data, pass)) = session.filter(|_| !st.is_stopping()) else {
+                st.control_watch.store(false, Ordering::SeqCst);
+                // An unlock that raced this exit saw the flag still set and spawned nothing.
+                if st.is_stopping() || st.session.read().await.is_none() || st.control_watch.swap(true, Ordering::SeqCst) { return; }
+                continue;
+            };
+            let vaults: Vec<String> = std::fs::read_dir(data.join("vaults")).into_iter().flatten().flatten()
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .filter(|vault| super::ceremony::dir(&data, vault).is_ok_and(|dir| dir.exists("vault.sealed")))
+                .collect();
+            for vault in &vaults {
+                let _ = watch_control(&st, &data, &pass, vault);
+            }
+            if st.proposals.is_some() && st.active_payments.lock().is_ok_and(|mut active| active.insert("proposals".into())) {
+                let st = st.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _active = ActivePayment { st: &st, key: "proposals".into() };
+                    for vault in vaults {
+                        if ask_proposals(&st, &data, &pass, &vault).is_err() {
+                            eprintln!("vault {vault}: error asking about payment requests");
+                        }
+                    }
+                });
+            }
+            drop(st);
+            tokio::time::sleep(CONTROL_EVERY).await;
+        }
+    });
+}
+
+/// Asks [`AppState::proposals`] about each request this member has not answered, then does
+/// what `/api/payment-review` + `/api/payment-approve` (or `/api/payment-discard`) would.
+fn ask_proposals(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    let Some(ask) = &st.proposals else { return Ok(()) };
+    let (v, pending) = {
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+        let v = load_vault(st, data, pass, vault)?;
+        let pending = pending_for(data, pass, vault, v.slot)?;
+        (v, pending)
+    };
+    for row in pending {
+        if st.is_stopping() || st.session.blocking_read().is_none() { break; }
+        let Some(attempt) = row["attempt"].as_str() else { continue };
+        let reviewed = {
+            let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+            review_payment(st, data, pass, vault, attempt).and_then(|review| Ok((review, read_payment(data, pass, vault, attempt)?)))
+        };
+        let Ok((review, p)) = reviewed else { continue };
+        let summary = json!({
+            "vault_name": super::vault_label(&v.name), "proposer": p.proposer, "recipient": p.recipient,
+            "amount_zat": p.amount_zat, "fee_zat": p.fee_zat, "change_zat": p.change_zat, "memo": p.memo,
+            "approvals": p.approvals.len(), "threshold": v.threshold, "replaces": p.replaces.as_ref().map(|r| &r.attempt),
+        });
+        match ask(&summary.to_string()) {
+            super::ApprovalAnswer::Approve => {
+                let body = json!({"vault": vault, "attempt": attempt, "review_token": review["review_token"], "intent_hash": review["intent_hash"]});
+                match approve_payment(st, data, pass, &body) {
+                    Ok(_) => eprintln!("payment {attempt}: member {} approved the request on the terminal", v.slot),
+                    Err(error) => eprintln!("payment {attempt}: approval not recorded: {error}"),
+                }
+            }
+            super::ApprovalAnswer::Refuse => {
+                let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+                let mut p = read_payment(data, pass, vault, attempt)?;
+                if dismiss(data, pass, &v, &mut p)? {
+                    eprintln!("payment {attempt}: member {} declined the request on the terminal", v.slot);
+                }
+            }
+            super::ApprovalAnswer::Timeout => {}
+        }
+    }
+    Ok(())
+}
+
 fn control_round(st: &Shared, data: &Path, pass: &str, vault: &str) {
     set_control_status(st, vault, |s| s.in_progress = true);
     let started = std::time::Instant::now();
@@ -2920,6 +3013,14 @@ fn restore_workers(st: &Shared, data: &Path, pass: &str, vault: &str, slot: u16)
         ensure_worker(st, data, pass, vault, &attempt, slot)?;
     }
     watch_chain(st, data, pass, vault)
+}
+
+/// Called with `st.payment` held.
+fn dismiss(data: &Path, pass: &str, v: &Vault, p: &mut Payment) -> Result<bool, String> {
+    if !can_dismiss(p, v.slot) { return Ok(false); }
+    p.phase = "dismissed".into();
+    save_payment(data, pass, p)?;
+    Ok(true)
 }
 
 fn can_dismiss(p: &Payment, slot: u16) -> bool {
@@ -3019,9 +3120,7 @@ pub(super) async fn discard(State(st): State<Shared>, Json(body): Json<Value>) -
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&st, &data, &pass, &vault)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
-        if can_dismiss(&p, v.slot) {
-            p.phase = "dismissed".into();
-            save_payment(&data, &pass, &p)?;
+        if dismiss(&data, &pass, &v, &mut p)? {
             return Ok(json!({"phase":"dismissed"}));
         }
         stop_payment(&st, &data, &pass, &v, &mut p)?;
@@ -4862,6 +4961,39 @@ mod tests {
         assert!(!stuck(&data, &v, &old, &[old.clone(), cancel.clone()]).unwrap());
         cancel.phase = "cancelled".into();
         assert!(stuck(&data, &v, &old, &[old.clone(), cancel]).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_headless_member_watches_its_vaults_only_while_unlocked() {
+        use crate::host::state::Session;
+        let data = std::env::temp_dir().join(format!("loki-control-watch-{}", Uuid::new_v4()));
+        let vault = hex::encode([7u8; 32]);
+        std::fs::create_dir_all(data.join("vaults").join(&vault)).unwrap();
+        std::fs::write(data.join("vaults").join(&vault).join("vault.sealed"), b"").unwrap();
+        let st = state(&data, "http://127.0.0.1:9");
+        let running = |st: &Shared| st.control_watch.load(Ordering::SeqCst);
+        let watching = |st: &Shared| st.active_payments.lock().unwrap().contains(&format!("control/{vault}"));
+        async fn until(what: impl Fn() -> bool) -> bool {
+            for _ in 0..100 {
+                if what() { return true; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+        for _ in 0..2 {
+            let session = Session { passphrase: Zeroizing::new("pass".into()), data: data.clone() };
+            assert!(st.activate_session(st.session_generation(), session).await);
+            assert!(running(&st));
+            assert!(until(|| watching(&st)).await, "unlock syncs the vault's control sessions without an HTTP client");
+            st.lock_session().await;
+            assert!(until(|| !running(&st) && !watching(&st)).await, "locking stops both loops");
+        }
+
+        let mut native = state(&data, "http://127.0.0.1:9");
+        Arc::get_mut(&mut native).unwrap().config.native = true;
+        spawn_control_watch(&native);
+        assert!(!running(&native), "the native app polls from its UI");
         std::fs::remove_dir_all(data).unwrap();
     }
 

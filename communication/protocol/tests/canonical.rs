@@ -831,7 +831,7 @@ fn metadata_schema_http_persisted_counters() {
 #[test]
 fn metadata_schema_http_bounds_and_semantics() {
     assert!(http::decode_error(&[0x82, 1, 0]).is_err());
-    assert!(http::decode_error(&[0x82, 1, 11]).is_err());
+    assert!(http::decode_error(&[0x82, 1, 12]).is_err());
     assert_eq!(http::decode_error(&[0x82, 2, 1]), Err(WireError::Version));
     assert!(http::decode_error(&[0x82, 1, 0x18, 1]).is_err());
     assert_eq!(http::validate_limit(None).unwrap(), 100);

@@ -18,9 +18,10 @@
 //! Never proxy the private API on `--port`.
 //!
 //! `--pairing-stdout` is for launchers that connect stdout to a private pipe, never a log.
-//! Without `--approve-from` this process has no approval channel and refuses every payment;
-//! members sign from the native app. `--approve-from` is for test harnesses only: see
-//! `host::file_approval`.
+//! Without `--approve-from` payments are answered on the controlling terminal: each new request
+//! from another member, then the signer's own check of the transaction (type the exact amount in
+//! zatoshis). With no terminal, requests stay pending and signing refuses. `--approve-from` is for
+//! test harnesses only: see `host::file_approval`.
 
 use loki_poc::host;
 

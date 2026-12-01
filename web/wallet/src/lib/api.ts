@@ -2,6 +2,7 @@
 
 import { signer, ApiError, type CreateSignerOpts, type EnrolledMember, type SignerSession, type UnlockOpts } from "./signer.ts";
 import { isLokiSignerUrl } from "./lokisigner-url.ts";
+import { registrationSlot } from "./member-admission.ts";
 export { ApiError };
 export type { CustodyMethod, CreateSignerOpts, EnrolledMember, UnlockOpts } from "./signer";
 export type Slot = { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string; lokisigner_url?: string };
@@ -62,8 +63,8 @@ export async function pairDevice(link: string, expectedSlot?: number, cancel?: A
     if (expectedSlot !== undefined && member.slot !== expectedSlot) {
       throw new Error(`Pairing link belongs to a different member. Use the link for slot ${expectedSlot}.`);
     }
-    const listed = await findMember({ slot: member.slot }, signal);
-    if (!listed || listed.signing_pubkey !== member.signing_pubkey || listed.relay_pubkey !== member.relay_pubkey || listed.advertise_url !== member.advertise_url) {
+    const row = await memberByKey(member.signing_pubkey, signal);
+    if (!row || row.slot !== member.slot || row.relay_pubkey !== member.relay_pubkey || row.advertise_url !== member.advertise_url) {
       throw new Error("Device identity does not match the public roster; register the device first");
     }
     const status = await nativeApi<{ phase: string }>(session, "status", undefined, signal);
@@ -89,45 +90,63 @@ export class LokiSignerStartupTimeout extends Error {
   }
 }
 
-export async function connectLokiSigner(slot: number, show: (progress: ConnectProgress) => void, signal: AbortSignal): Promise<void> {
+export type ConnectCode = { slot: number; signing_pubkey: string; relay_pubkey: string; lokisigner_url: string };
+const CONNECT_CODE_FIELDS = ["coordinator", "lokisigner_url", "relay_pubkey", "signing_pubkey", "slot", "v"];
+
+/** Decodes the public "browser connect code" Loki shows on the Mac; it must name this coordinator. */
+export function readConnectCode(text: string, origin: string): ConnectCode {
+  const invalid = new Error("Paste the browser connect code shown by Loki on this Mac.");
+  const raw = text.trim();
+  if (!/^[A-Za-z0-9_-]{1,2048}$/.test(raw)) throw invalid;
+  let code: Record<string, unknown>;
+  try { code = JSON.parse(atob(raw.replaceAll("-", "+").replaceAll("_", "/"))); } catch { throw invalid; }
+  if (typeof code !== "object" || code === null || Object.keys(code).sort().join() !== CONNECT_CODE_FIELDS.join() || code.v !== 1) throw invalid;
+  if (code.coordinator !== origin) throw new Error("This connect code belongs to another coordinator.");
+  const { slot, signing_pubkey, relay_pubkey, lokisigner_url } = code;
+  try { registrationSlot(slot); } catch { throw invalid; }
+  if (typeof signing_pubkey !== "string" || !/^[0-9a-f]{64}$/.test(signing_pubkey)
+    || typeof relay_pubkey !== "string" || !/^[0-9a-f]{64}$/.test(relay_pubkey)) throw invalid;
+  if (!isLokiSignerUrl(lokisigner_url)) throw new Error("The connect code does not hold a valid LokiSigner loopback address.");
+  return { slot: slot as number, signing_pubkey, relay_pubkey, lokisigner_url };
+}
+
+export async function connectLokiSigner(text: string, show: (progress: ConnectProgress) => void, signal: AbortSignal): Promise<void> {
+  const { slot, signing_pubkey, relay_pubkey, lokisigner_url: endpoint } = readConnectCode(text, window.location.origin);
   show({ phase: "starting" });
+  const row = await memberByKey(signing_pubkey, signal);
+  if (!row || row.slot !== slot || row.relay_pubkey !== relay_pubkey || (row.lokisigner_url !== undefined && row.lokisigner_url !== endpoint)) {
+    throw new Error("This connect code does not match the coordinator's roster. Copy a new code from Loki on this Mac.");
+  }
   const starting = new AbortController();
   const discovery = AbortSignal.any([signal, starting.signal]);
   const deadline = setTimeout(() => starting.abort(new LokiSignerStartupTimeout()), 60_000);
   try {
     while (true) {
       discovery.throwIfAborted();
-      const member = await findMember({ slot }, discovery);
+      const stalled = new AbortController();
+      const responseSignal = AbortSignal.any([discovery, stalled.signal]);
+      const timer = setTimeout(() => stalled.abort(), 15_000);
+      const res = await fetch(`${endpoint}/api/connect`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot, signing_pubkey, relay_pubkey }),
+        signal: responseSignal, credentials: "omit", redirect: "error", cache: "no-store",
+      }).catch(() => null).finally(() => clearTimeout(timer));
       discovery.throwIfAborted();
-      const endpoint = member?.lokisigner_url;
-      if (endpoint !== undefined && !isLokiSignerUrl(endpoint)) throw new Error("The coordinator did not give a valid LokiSigner loopback address.");
-      if (member && endpoint) {
-        const { signing_pubkey, relay_pubkey } = member;
-        const stalled = new AbortController();
-        const responseSignal = AbortSignal.any([discovery, stalled.signal]);
-        const timer = setTimeout(() => stalled.abort(), 15_000);
-        const res = await fetch(`${endpoint}/api/connect`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ slot, signing_pubkey, relay_pubkey }),
-          signal: responseSignal, credentials: "omit", redirect: "error", cache: "no-store",
-        }).catch(() => null).finally(() => clearTimeout(timer));
-        discovery.throwIfAborted();
-        if (res?.ok) {
-          clearTimeout(deadline);
-          const decision = setTimeout(() => stalled.abort(new Error("LokiSigner connection timed out. Try again.")), 120_000);
-          const capability = await readConnectDecision(res, show, responseSignal).finally(() => clearTimeout(decision));
-          responseSignal.throwIfAborted();
-          sessionStorage.setItem(LOKISIGNER_SLOT, String(slot));
-          sessionStorage.setItem("loki_me", JSON.stringify({ slot }));
-          sessionStorage.removeItem(PAIRING);
-          lokiSignerSession = { endpoint, capability, lokisigner: true };
-          return;
-        }
-        if (res && ![404, 405, 425].includes(res.status)) {
-          throw new Error(res.status === 429
-            ? "LokiSigner is showing another connection request or waiting before it can show a new one. Refuse any request you did not start, then try again in a few seconds."
-            : "LokiSigner did not allow this connection.");
-        }
+      if (res?.ok) {
+        clearTimeout(deadline);
+        const decision = setTimeout(() => stalled.abort(new Error("LokiSigner connection timed out. Try again.")), 120_000);
+        const capability = await readConnectDecision(res, show, responseSignal).finally(() => clearTimeout(decision));
+        responseSignal.throwIfAborted();
+        sessionStorage.setItem(LOKISIGNER_SLOT, String(slot));
+        sessionStorage.setItem("loki_me", JSON.stringify({ slot }));
+        sessionStorage.removeItem(PAIRING);
+        lokiSignerSession = { endpoint, capability, lokisigner: true };
+        return;
+      }
+      if (res && ![404, 405, 425].includes(res.status)) {
+        throw new Error(res.status === 429
+          ? "LokiSigner is showing another connection request or waiting before it can show a new one. Refuse any request you did not start, then try again in a few seconds."
+          : "LokiSigner did not allow this connection.");
       }
       await new Promise<void>((resolve) => {
         const wake = () => { clearTimeout(timer); discovery.removeEventListener("abort", wake); resolve(); };
@@ -244,14 +263,16 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
   }
 }
 
-// The coordinator directory has no member cap, so the wallet looks up the one member it
-// needs instead of reading a listing.
-export async function findMember(query: { slot: number } | { signing_pubkey: string }, signal?: AbortSignal): Promise<Slot | undefined> {
-  const params = new URLSearchParams("slot" in query ? { slot: String(query.slot) } : { signing_pubkey: query.signing_pubkey });
-  const res = await fetch(`/api/members?${params}`, { cache: "no-store", signal });
-  if (!res.ok) throw new Error("could not read public roster");
-  const rows = (await res.json()).slots as Slot[];
-  return rows.find((m) => "slot" in query ? m.slot === query.slot : m.signing_pubkey === query.signing_pubkey);
+async function memberByKey(signing_pubkey: string, signal?: AbortSignal): Promise<Slot | undefined> {
+  const res = await fetch(`/api/members?signing_pubkey=${encodeURIComponent(signing_pubkey)}`, { cache: "no-store", signal });
+  if (!res.ok) throw new Error("could not read your roster entry");
+  return ((await res.json()).slots as Slot[]).find((m) => m.signing_pubkey === signing_pubkey);
+}
+
+export async function slotRegistered(slot: number, signal?: AbortSignal): Promise<boolean> {
+  const res = await fetch(`/api/members?slot=${slot}`, { cache: "no-store", signal });
+  if (!res.ok) throw new Error("could not check the slot");
+  return ((await res.json()).slots as { slot: number }[]).some((m) => m.slot === slot);
 }
 
 export function hasSigner(): Promise<boolean> { return signer.hasSigner(); }
@@ -267,7 +288,7 @@ export async function createSigner(opts: CreateSignerOpts): Promise<SignerSessio
 }
 export async function unlock(opts: UnlockOpts): Promise<SignerSession> {
   const s = await signer.unlock(opts);
-  const slot = s.slot ?? (await findMember({ signing_pubkey: s.profile.id }, AbortSignal.timeout(15_000)).catch(() => undefined))?.slot;
+  const slot = s.slot ?? (await memberByKey(s.profile.id, AbortSignal.timeout(15_000)).catch(() => undefined))?.slot;
   rememberMe({ ...s, slot });
   return s;
 }

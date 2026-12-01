@@ -59,7 +59,9 @@ class FixtureWallet implements WalletApi {
       'status' => {
         'phase': 'home',
         'network': 'testnet',
+        'profile': {'id': 'a' * 64, 'name': 'Abix', 'version': 1},
         'paired_coordinator': coordinator,
+        'connect_code': 'eyJ2IjoxfQ',
         'vaults': [
           {
             'vault': studio,

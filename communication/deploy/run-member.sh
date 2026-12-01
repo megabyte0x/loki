@@ -79,7 +79,7 @@ start_member "$port" "$data/member.log" "$data/pids" \
   ${advertise:+--peer-port "$peer_port" --advertise-url "$advertise"}
 
 curl -sf --max-time 10 "$coordinator/api/members?slot=$slot" | grep -Eq "\"slot\": *$slot([,} ]|$)" \
-  || { echo "warning: slot $slot not yet visible in $coordinator/api/members?slot=$slot; registration retries, see $data/member.log" >&2; }
+  || { echo "warning: slot $slot not yet registered at $coordinator; registration retries, see $data/member.log" >&2; }
 
 echo "=============================================================="
 echo "member slot $slot running; registering with $coordinator"

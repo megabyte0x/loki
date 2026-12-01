@@ -302,3 +302,27 @@ test('a binding saved before a crashed roster write still reserves and recovers 
     assert.deepEqual(await members.registerMember(response(d, retry), origin), first);
   } finally { cleanup(dir); }
 });
+
+test('GET /api/members shows the full roster only to the operator token; others get their own row or a slot check', () => {
+  const rows = [
+    { slot: 2, signing_pubkey: '11'.repeat(32), relay_pubkey: '22'.repeat(32), advertise_url: '', lokisigner_url: 'http://127.0.0.1:41227' },
+    { slot: 5, signing_pubkey: '33'.repeat(32), relay_pubkey: '44'.repeat(32), advertise_url: 'https://peer.example' },
+  ];
+  const query = (search, authorization = null, token = 'operator-secret') =>
+    members.rosterQuery(new URLSearchParams(search), authorization, () => rows, token);
+  const empty = { status: 200, body: { slots: [] } };
+  assert.deepEqual(query(''), empty, 'no parameter and no token');
+  assert.deepEqual(query('', 'Bearer operator-secret'), { status: 200, body: { slots: rows } });
+  for (const wrong of ['Bearer operator-secre', 'Bearer operator-secret ', 'bearer operator-secret', 'operator-secret', '']) {
+    assert.deepEqual(query('', wrong), empty, wrong);
+  }
+  assert.deepEqual(query('', 'Bearer ', ''), empty, 'an unset token never matches');
+  assert.deepEqual(query('', 'Bearer undefined', undefined), empty);
+  assert.deepEqual(query(`signing_pubkey=${'33'.repeat(32)}`), { status: 200, body: { slots: [rows[1]] } });
+  assert.deepEqual(query(`signing_pubkey=${'55'.repeat(32)}`), empty);
+  assert.equal(query('signing_pubkey=AB').status, 400);
+  assert.deepEqual(query('slot=2'), { status: 200, body: { slots: [{ slot: 2 }] } });
+  assert.deepEqual(query('slot=3'), empty);
+  for (const bad of ['0', '4294967296', '-1', '2.0', '02x', '', '1e1']) assert.equal(query(`slot=${bad}`).status, 400, bad);
+  assert.equal(query(`slot=2&signing_pubkey=${'11'.repeat(32)}`, 'Bearer operator-secret').status, 400);
+});

@@ -1,4 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Martian+Mono:wght@400;500;600;700&display=swap");
 @import "tailwindcss";
 
 /* ── Loki: calm, dark-first. Solid rounded surfaces over the animated vault tunnel;
@@ -147,9 +146,9 @@
   --color-amber: var(--amber);
   --color-danger: var(--danger);
   --color-muted: var(--muted);
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Martian Mono", ui-monospace, monospace;
-  --font-display: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+  --font-display: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
 }
 
 html, body { min-height: 100%; }
@@ -158,7 +157,7 @@ html { scroll-padding-top: 7rem; }
 
 body {
   color: var(--foreground);
-  font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
@@ -172,7 +171,7 @@ body::before {
   background: var(--field);
 }
 
-h1, h2, h3, .font-display { font-family: "Inter", ui-sans-serif, system-ui, sans-serif; letter-spacing: -0.02em; }
+h1, h2, h3, .font-display { font-family: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif; letter-spacing: -0.02em; }
 
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; }
 /* Screen headings take programmatic focus for screen readers; they are not tab stops. */
@@ -182,6 +181,9 @@ button:not(:disabled) { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 input[type="checkbox"] { accent-color: var(--blue); }
 .font-mono { font-variant-numeric: tabular-nums; }
+/* Buttons, captions and pills use the mono face; body text stays sans. Zero specificity so
+   .font-display and card buttons (.glass) keep their own face. */
+:where(button:not(.glass), .pill) { font-family: var(--font-plex-mono), ui-monospace, monospace; }
 
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { scrollbar-width: none; }
@@ -231,7 +233,7 @@ a { color: var(--blue); }
 
 /* Mono section labels. */
 .eyebrow {
-  font-family: "Martian Mono", ui-monospace, monospace;
+  font-family: var(--font-plex-mono), ui-monospace, monospace;
   font-size: 10.5px;
   letter-spacing: 0.16em;
   text-transform: uppercase;

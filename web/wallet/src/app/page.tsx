@@ -15,7 +15,7 @@ import {
   hasSignerHint,
   forgetSession,
   logout,
-  findMember,
+  slotRegistered,
   hasLokiSignerSession,
   lastLokiSignerSlot,
   requestPairingLink,
@@ -31,7 +31,6 @@ import {
   type CustodyMethod,
   type PairingLink,
   type PendingApproval,
-  type Slot,
   type RecoveryStatus,
 } from "@/lib/api";
 import { comparesInLokiSigner, emptyHistoryText, invitePreview, nativeRosterRefusal, pairingSecondsLeft, paymentLabel, rememberedVaultSlot, rememberVaultSlot, storageLabel } from "@/lib/wallet-ui";
@@ -518,29 +517,11 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
   };
   const [nativeOpen, setNativeOpen] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
-  // The coordinator directory has no member cap, so this tab looks up only the slot the
-  // member names (remembered, just reserved, or typed) instead of listing every member app.
-  const [choice, setChoice] = useState<number | "paste">();
-  const [typed, setTyped] = useState("");
-  const [found, setFound] = useState<{ slot: number; member: Slot | null }>();
-  const choose = (slot: number) => { setChoice(slot); setTyped(String(slot)); };
-  const typedSlot = (value: string) => /^[1-9][0-9]{0,9}$/.test(value) && Number(value) <= 0xffffffff ? Number(value) : undefined;
+  const [nativeApp, setNativeApp] = useState<"lokisigner" | "paste">("lokisigner");
+  const [reserved, setReserved] = useState<number>();
   useEffect(() => {
-    const last = lastLokiSignerSlot();
-    if (last !== undefined) { choose(last); setNativeOpen(true); }
+    if (lastLokiSignerSlot() !== undefined) setNativeOpen(true);
   }, []);
-  const selected = choice;
-  const selectedSlot = typeof selected === "number" ? selected : undefined;
-  useEffect(() => {
-    if (!nativeOpen || selectedSlot === undefined) return;
-    const loading = new AbortController();
-    findMember({ slot: selectedSlot }, loading.signal).then((member) => setFound({ slot: selectedSlot, member: member ?? null })).catch(() => {
-      if (!loading.signal.aborted) setFound({ slot: selectedSlot, member: null });
-    });
-    return () => loading.abort();
-  }, [nativeOpen, selectedSlot]);
-  const looked = found?.slot === selectedSlot ? found : undefined;
-  const selectedMember = looked?.member ?? undefined;
 
   return <FullScreen calm>
     <div className="panel w-full max-w-md px-6 py-8 sm:px-10">
@@ -605,25 +586,18 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
       <details open={nativeOpen} className="mt-4 text-xs text-muted" onToggle={(e) => setNativeOpen(e.currentTarget.open)}>
         <summary className="min-h-11 cursor-pointer hover:text-mint">Use a native member app instead</summary>
         <h2 className="mb-1 mt-3 text-sm font-semibold text-[var(--ink)]">1 · Pair a new native signer</h2>
-        <NativePairingLink open={nativeOpen} onReserved={choose} onRegistered={(member) => setFound({ slot: member.slot, member })} />
+        <NativePairingLink open={nativeOpen} onReserved={setReserved} />
         <h2 className="mb-1 mt-5 text-sm font-semibold text-[var(--ink)]">2 · Connect this wallet tab</h2>
         {nativeOpen && <>
-          {selected !== "paste" && <label className="my-2 block">
-            Your member app&apos;s slot on this coordinator
-            <input value={typed} inputMode="numeric" autoComplete="off" spellCheck={false} placeholder="e.g. 7" disabled={busy || nativeBusy}
-              onChange={(e) => {
-                const value = e.target.value.trim();
-                setTyped(value);
-                setChoice(typedSlot(value));
-              }}
-              className="glass mt-1 w-full rounded-full px-4 py-2.5 font-mono text-[var(--ink)]" />
-          </label>}
-          <button type="button" className="min-h-11 text-mint" disabled={busy || nativeBusy}
-            onClick={() => setChoice(selected === "paste" ? typedSlot(typed) : "paste")}>
-            {selected === "paste" ? "Connect LokiSigner by slot instead" : "Headless or older member app"}
-          </button>
-          {selectedSlot !== undefined && !looked && <p role="status" className="my-2">Looking up slot {selectedSlot}…</p>}
-          {selected !== undefined && (selected === "paste" || looked) && !busy && <NativeTabConnection key={selected} member={selectedMember} slot={selectedSlot} disabled={nativeBusy}
+          <label className="my-2 block">
+            Member app
+            <select value={nativeApp} disabled={busy || nativeBusy} onChange={(e) => setNativeApp(e.target.value === "paste" ? "paste" : "lokisigner")}
+              className="glass mt-1 w-full rounded-full px-4 py-2.5 text-[var(--ink)]">
+              <option value="lokisigner">LokiSigner</option>
+              <option value="paste">Headless or older member app</option>
+            </select>
+          </label>
+          {!busy && <NativeTabConnection key={nativeApp} lokiSigner={nativeApp === "lokisigner"} slot={reserved} disabled={nativeBusy}
             onBusy={setNativeBusy} onConnected={onLoggedIn} />}
         </>}
       </details>
@@ -634,7 +608,7 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
 const ROSTER_POLL_MS = 3000;
 const ROSTER_GRACE_MS = 60_000;
 
-function NativePairingLink({ open, onReserved, onRegistered }: { open: boolean; onReserved: (slot: number) => void; onRegistered: (member: Slot) => void }) {
+function NativePairingLink({ open, onReserved }: { open: boolean; onReserved: (slot: number) => void }) {
   const [link, setLink] = useState<PairingLink | null>(null);
   const [slot, setSlot] = useState<number>();
   const [registered, setRegistered] = useState<number | null>(null);
@@ -671,17 +645,16 @@ function NativePairingLink({ open, onReserved, onRegistered }: { open: boolean; 
     const poll = setInterval(async () => {
       if (Date.now() > link.expires + ROSTER_GRACE_MS) { clearInterval(poll); return; }
       try {
-        const member = await findMember({ slot: link.slot });
-        if (!stopped && member) { setRegistered(link.slot); onRegistered(member); }
+        if (await slotRegistered(link.slot) && !stopped) setRegistered(link.slot);
       } catch {}
     }, ROSTER_POLL_MS);
     return () => { stopped = true; clearInterval(tick); clearInterval(poll); };
-  }, [watching, link, onRegistered]);
+  }, [watching, link]);
 
   if (registered !== null) {
     return <>
       <p role="status" className="my-2 font-medium text-mint">
-        Slot {registered} now appears on the roster. If LokiSigner is running and paired with that slot, connect below.
+        Slot {registered} is now registered. Copy the browser connect code from Loki on this Mac and paste it below.
       </p>
       <button type="button" disabled={busy} onClick={() => request(undefined)} className="min-h-11 text-mint">
         {busy ? "Requesting…" : "LokiSigner did not pair? Get a link for another slot"}

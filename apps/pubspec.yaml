@@ -19,12 +19,22 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - fonts/Inter-OFL.txt
-    - fonts/MartianMono-OFL.txt
+    - fonts/IBMPlexSans-OFL.txt
+    - fonts/IBMPlexMono-OFL.txt
   fonts:
-    - family: Inter
+    - family: IBM Plex Sans
       fonts:
-        - asset: fonts/Inter.ttf
-    - family: Martian Mono
+        - asset: fonts/IBMPlexSans-Regular.ttf
+        - asset: fonts/IBMPlexSans-Medium.ttf
+          weight: 500
+        - asset: fonts/IBMPlexSans-SemiBold.ttf
+          weight: 600
+        - asset: fonts/IBMPlexSans-Bold.ttf
+          weight: 700
+    - family: IBM Plex Mono
       fonts:
-        - asset: fonts/Mono.ttf
+        - asset: fonts/IBMPlexMono-Regular.ttf
+        - asset: fonts/IBMPlexMono-Medium.ttf
+          weight: 500
+        - asset: fonts/IBMPlexMono-SemiBold.ttf
+          weight: 600

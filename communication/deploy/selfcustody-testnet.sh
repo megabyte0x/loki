@@ -37,7 +37,8 @@ member_bin="$core/target/release/loki_member_app"
 
 echo "== coordinator on :$web_port =="
 private_output "$root/coordinator.log"
-( cd "$web" && export HOSTNAME=localhost PORT="$web_port" PUBLIC_PORT="$web_port" LOKI_REGISTRY="$root/registry.json" \
+roster_token=$(openssl rand -hex 32)
+( cd "$web" && export HOSTNAME=localhost PORT="$web_port" PUBLIC_PORT="$web_port" LOKI_REGISTRY="$root/registry.json" LOKI_ROSTER_TOKEN="$roster_token" \
   LOKI_SIGNUPS_PER_HOUR=16 LOKI_IP_PAIRING_PER_MINUTE=100 LOKI_IP_PAIRING_PER_DAY=1000 \
   && exec node server.js >"$root/coordinator.log" 2>&1 ) &
 echo $! >> "$root/pids"
@@ -64,11 +65,13 @@ done
 
 registered=0
 for _ in {1..75}; do
-  registered=$(python3 - "$coordinator" <<'PY' 2>/dev/null
-import json, sys, urllib.request
+  registered=$(LOKI_ROSTER_TOKEN="$roster_token" python3 - "$coordinator" <<'PY' 2>/dev/null
+import json, os, sys, urllib.request
 url, total, after = sys.argv[1] + "/api/members", 0, None
+headers = {"Authorization": "Bearer " + os.environ["LOKI_ROSTER_TOKEN"]}
 while True:
-    page = json.load(urllib.request.urlopen(url + ("" if after is None else f"?after={after}"), timeout=1))
+    request = urllib.request.Request(url + ("" if after is None else f"?after={after}"), headers=headers)
+    page = json.load(urllib.request.urlopen(request, timeout=1))
     total += len(page["slots"])
     after = page.get("next")
     if after is None:

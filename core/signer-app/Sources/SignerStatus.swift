@@ -11,6 +11,8 @@ final class SignerStatusWindow: NSObject, NSWindowDelegate {
     private let unlock: () -> Void
     private let values = (0..<6).map { _ in NSTextField(wrappingLabelWithString: "—") }
     private lazy var button = NSButton(title: "Unlock…", target: self, action: #selector(unlockClicked))
+    private lazy var copyCode = NSButton(title: "Copy Browser Connect Code", target: self, action: #selector(copyCodeClicked))
+    private var connectCode: String?
     private lazy var window = makeWindow()
     private var refreshTimer: Timer?
     private var refreshing = false
@@ -45,6 +47,12 @@ final class SignerStatusWindow: NSObject, NSWindowDelegate {
         unlock()
     }
 
+    @objc private func copyCodeClicked() {
+        guard let code = connectCode else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+    }
+
     private func refresh() {
         guard window.isVisible else { return }
         button.isEnabled = canUnlock()
@@ -66,6 +74,8 @@ final class SignerStatusWindow: NSObject, NSWindowDelegate {
                     (status?["vaults"] as? NSNumber)?.stringValue ?? "—",
                 ]
                 for (field, value) in zip(self.values, text) where field.stringValue != value { field.stringValue = value }
+                self.connectCode = status?["connect_code"] as? String
+                self.copyCode.isEnabled = self.connectCode != nil
                 self.lastError.stringValue = status == nil ? "LokiSigner couldn’t read its status."
                     : self.localError() ?? status?["last_error"] as? String ?? "None this launch"
             }
@@ -98,7 +108,9 @@ final class SignerStatusWindow: NSObject, NSWindowDelegate {
         grid.column(at: 1).xPlacement = .fill
         grid.yPlacement = .top
 
-        let content = NSStackView(views: [grid, button])
+        copyCode.isEnabled = false
+        copyCode.toolTip = "Paste this code in the wallet tab to connect it to LokiSigner. It holds no secrets."
+        let content = NSStackView(views: [grid, NSStackView(views: [button, copyCode])])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 18
