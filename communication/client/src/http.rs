@@ -105,6 +105,52 @@ impl RelayHttp {
         }
         verify_nonce_claim(route, proof.claimant, cid, wire, challenge, status, &raw)
     }
+
+    /// Enrolls every signer of a vault at one witness; returns whether this call enrolled them.
+    pub async fn enroll_nonce_vault(
+        &self,
+        route: &RelayRoute,
+        authorize: impl FnOnce(Id32) -> nonce::Enrollment,
+    ) -> ClientResult<bool> {
+        crate::validate_endpoint(&route.endpoint, self.development)?;
+        let mut challenge = [0; 32];
+        getrandom::fill(&mut challenge).map_err(|_| ClientError::Crypto)?;
+        let request = authorize(challenge);
+        let vault = request.roster.id();
+        let url = format!(
+            "{}/v1/mailboxes/{}/nonce-vaults/{}",
+            route.endpoint.trim_end_matches('/'),
+            hex::encode(route.mailbox),
+            hex::encode(vault)
+        );
+        let mut response = self
+            .client
+            .put(url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header("x-loki-challenge", hex::encode(challenge))
+            .body(request.to_bytes())
+            .send()
+            .await?;
+        let (status, raw) = finish(&mut response, "application/cbor", RECEIPT_CAP, None).await?;
+        if status != 200 && status != 201 {
+            return Err(ClientError::Transport);
+        }
+        let created = status == 201;
+        let (input, signature) = nonce::EnrollmentReceipt {
+            pin: route.pin.clone(),
+            mailbox: route.mailbox,
+            vault,
+            challenge,
+            created,
+        }
+        .expect(&raw)
+        .map_err(|_| ClientError::Receipt)?;
+        VerifyingKey::from_bytes(&route.pin.key)
+            .map_err(|_| ClientError::Config)?
+            .verify_strict(&input, &Signature::from_bytes(&signature))
+            .map_err(|_| ClientError::Receipt)?;
+        Ok(created)
+    }
     pub fn new() -> ClientResult<Self> {
         Self::build(true)
     }
@@ -182,7 +228,7 @@ impl RelayHttp {
                 return Err(ClientError::Transport);
             }
             return Err(match code {
-                ErrorCode::InvalidCapability => ClientError::Identity,
+                ErrorCode::InvalidCapability | ErrorCode::NotEnrolled => ClientError::Identity,
                 ErrorCode::Conflict => ClientError::Conflict,
                 ErrorCode::ObjectTooLarge
                 | ErrorCode::AdmissionLimit
@@ -832,6 +878,7 @@ fn map_status(status: u16, body: &[u8], missing: Option<Id32>) -> ClientError {
     }
     match code {
         ErrorCode::InvalidCapability => ClientError::Identity,
+        ErrorCode::NotEnrolled => ClientError::NotEnrolled,
         ErrorCode::Conflict => ClientError::Conflict,
         ErrorCode::CursorAhead => ClientError::Cursor,
         ErrorCode::ObjectNotFound => match missing {

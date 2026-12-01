@@ -1,6 +1,8 @@
-use loki_relay_protocol::nonce::Claimant;
+use loki_relay_protocol::nonce::VaultRoster;
 use loki_relay_server::{
-    capability::provisioning_verifier, http::router, DbHandle, Limits, RelayError, RelayResult,
+    capability::provisioning_verifier,
+    http::{router_enrolling, OpenEnrollment},
+    DbHandle, Limits, RelayError, RelayResult,
     RelayStore,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -23,9 +25,9 @@ fn dispatch(args: impl Iterator<Item = String>) -> RelayResult<()> {
     match Cli::parse(args)? {
         Cli::Init(args) => init(args),
         Cli::Serve(args) => serve(args),
-        Cli::EnrollNonce { root, mailbox, claimant, quota } => {
+        Cli::EnrollNonce { root, mailbox, roster, quota } => {
             let limits = persisted_limits(&root)?;
-            RelayStore::open(&root, limits)?.enroll_nonce_claimant(mailbox, claimant, quota)
+            RelayStore::open(&root, limits)?.enroll_nonce_roster(mailbox, &roster, quota)
         }
     }
 }
@@ -33,7 +35,7 @@ fn dispatch(args: impl Iterator<Item = String>) -> RelayResult<()> {
 enum Cli {
     Init(InitArgs),
     Serve(ServeArgs),
-    EnrollNonce { root: PathBuf, mailbox: [u8; 32], claimant: Claimant, quota: u64 },
+    EnrollNonce { root: PathBuf, mailbox: [u8; 32], roster: VaultRoster, quota: u64 },
 }
 
 struct InitArgs {
@@ -47,6 +49,7 @@ struct InitArgs {
 struct ServeArgs {
     root: PathBuf,
     listen: SocketAddr,
+    open: Option<OpenEnrollment>,
 }
 
 impl Cli {
@@ -61,7 +64,7 @@ impl Cli {
             let Some(value) = args.next() else {
                 return Err(RelayError::MalformedRequest);
             };
-            if value.starts_with("--") || flags.iter().any(|(name, _)| name == &flag) {
+            if value.starts_with("--") || (flag != "--member" && flags.iter().any(|(name, _)| name == &flag)) {
                 return Err(RelayError::MalformedRequest);
             }
             flags.push((flag, value));
@@ -97,27 +100,52 @@ impl Cli {
                 }))
             }
             "serve" => {
-                if flags.len() != 2 {
+                if flags.len() != 2 && flags.len() != 3 {
                     return Err(RelayError::MalformedRequest);
                 }
                 Ok(Self::Serve(ServeArgs {
                     root: PathBuf::from(take("--root")?),
                     listen: parse_listen(&take("--listen")?)?,
+                    open: if flags.len() == 3 {
+                        Some(match take("--open-enrollment")?.as_str() {
+                            "direct" => OpenEnrollment::Direct,
+                            "proxied" => OpenEnrollment::Proxied,
+                            _ => return Err(RelayError::MalformedRequest),
+                        })
+                    } else {
+                        None
+                    },
                 }))
             }
-            "enroll-nonce" if flags.len() == 6 => {
-                let id = |name| {
+            "enroll-nonce" => {
+                let members: Vec<_> = flags.iter().filter(|(flag, _)| flag == "--member").collect();
+                if flags.len() != 5 + members.len() {
+                    return Err(RelayError::MalformedRequest);
+                }
+                let hex32 = |raw: &str| {
                     let mut bytes = [0; 32];
-                    hex::decode_to_slice(take(name)?, &mut bytes).map_err(|_| RelayError::MalformedRequest)?;
+                    hex::decode_to_slice(raw, &mut bytes).map_err(|_| RelayError::MalformedRequest)?;
                     Ok::<_, RelayError>(bytes)
                 };
+                let mut keys = std::collections::BTreeMap::new();
+                for (_, member) in &members {
+                    let (slot, key) = member.split_once(':').ok_or(RelayError::MalformedRequest)?;
+                    if keys.insert(decimal(slot)?, hex32(key)?).is_some() {
+                        return Err(RelayError::MalformedRequest);
+                    }
+                }
+                if !keys.keys().copied().eq(1..=keys.len() as u64) {
+                    return Err(RelayError::MalformedRequest);
+                }
                 Ok(Self::EnrollNonce {
                     root: PathBuf::from(take("--root")?),
-                    mailbox: id("--mailbox")?,
-                    claimant: Claimant {
-                        vault: id("--vault")?,
-                        slot: decimal(&take("--slot")?)?.try_into().map_err(|_| RelayError::MalformedRequest)?,
-                        key: id("--signing-key")?,
+                    mailbox: hex32(&take("--mailbox")?)?,
+                    roster: VaultRoster {
+                        vault: hex32(&take("--vault")?)?,
+                        threshold: decimal(&take("--threshold")?)?
+                            .try_into()
+                            .map_err(|_| RelayError::MalformedRequest)?,
+                        keys: keys.into_values().collect(),
                     },
                     quota: decimal(&take("--quota-bytes")?)?,
                 })
@@ -223,7 +251,7 @@ fn serve(args: ServeArgs) -> RelayResult<()> {
                 }
             }
         });
-        let app = router(db);
+        let app = router_enrolling(db, args.open);
         println!("{}", relay_url(bound));
         io::stdout()
             .flush()

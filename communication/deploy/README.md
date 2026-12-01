@@ -104,32 +104,87 @@ relays: the upgraded relays immediately require the digest header and `Content-L
 The claim signature format is unchanged. Do not forward chunked nonce claims or log the
 claim authorization.
 
-Stop both witnesses before upgrading. At each stopped relay, enroll each signer using the
-vault ID, FROST slot and Ed25519 signing key from the member-confirmed vault roster (not an
-unverified coordinator registry or a relay login key). Use that relay's existing mailbox ID
-from the witness configuration. Standalone payment signers use their own configured inboxes
-as witnesses, so enroll each signer on the two inboxes it uses.
+Stop both witnesses to upgrade them, and restart them before resuming signing. The public
+configuration contains only endpoints and pins. A `read` field in an old witness file is
+ignored by signing clients; the provisioning tool can still use it to check the mailbox. Read
+capabilities no longer authorize claims. Do not downgrade or roll either witness back.
+
+### Automatic enrollment
+
+A witness that serves with `--open-enrollment` enrolls new vaults itself, with no operator step:
+
+```sh
+loki-relay-server serve --root /path/to/relay-root --listen 127.0.0.1:39301 \
+  --open-enrollment proxied
+```
+
+When a vault finishes setup, its members ask both witnesses to enroll it, and retry until both
+accept. The request carries the vault ID, the threshold and every slot's Ed25519 signing key from
+the roster that member confirmed, never from the coordinator's registry. One roster member signs
+it for one witness key, run and mailbox and a fresh challenge, so it cannot be replayed at another
+witness or mailbox. The witness inserts every slot or none. A repeat stores nothing.
+
+The witness files a vault under a hash of that whole roster, not under the vault ID, and claims
+name the same hash. A roster with any other key has another hash, so nobody can take a vault's
+place by enrolling its vault ID first. Enrolling someone else's public key gains nothing either: a
+claim still needs that key's signature, and a key can claim a nonce only once, whatever roster it
+claims under.
+
+Anyone can enroll a vault of keys they made up, so enrollment is bounded:
+
+- Each signer reserves 256 KiB of claim budget (about 450 hosted claims). The operator can raise it
+  with `enroll-nonce`. A vault's budget is reserved when it enrolls, so later enrollments cannot
+  take it away.
+- All automatic enrollments together reserve at most half of the mailbox ceiling and half of the
+  relay ceiling. The rest stays available to `enroll-nonce`.
+- With `proxied`, one caller address (an IPv4 address or an IPv6 /48) can hold one eighth of that
+  half, or a single vault if that is larger. The root stores a keyed hash of the address, not the
+  address.
+- A relay accepts 60 new vaults an hour, and with `proxied` six an hour from one address. The
+  hourly counters reset on restart; the storage limits do not.
+
+Use `proxied` behind a TLS proxy or tunnel on the same host that sets, or appends to, the client's
+address as the rightmost `X-Forwarded-For` entry and is the relay's only caller. A request without
+that header is refused. `direct` ignores the header, so **every caller shares one budget and one
+caller can use the whole automatic allowance**. Use it only for local testing. Many addresses
+together can still fill the allowance, after which new vaults need `enroll-nonce`; vaults already
+enrolled are unaffected. Without the flag a witness enrolls no new vaults over HTTP, but still
+confirms the ones its operator enrolled. Set it only on a relay whose mailboxes are dedicated to
+nonce claims, because it covers every mailbox on the relay.
+
+The proxy must forward `PUT /v1/mailboxes/<mailbox>/nonce-vaults/<id>` as well as the claim route.
+The browser request needs no CORS header beyond those listed above.
+
+LokiSigner checks enrollment before it drafts or publishes a payment, and says why if a vault is
+not enrolled. After both witnesses accept a vault, that device does not ask again: a witness that
+later reports the vault missing has lost its record, so payments stop until its operator looks.
+
+### Enrolling by hand
+
+`enroll-nonce` is the fallback. It needs the witness stopped, takes the whole member-confirmed
+roster (not an unverified coordinator registry or a relay login key) and enrolls every signer or
+none. `--vault` is the vault ID, and `--quota-bytes` is per signer. Use that relay's existing
+mailbox ID from the witness configuration. Standalone payment signers use their own configured
+inboxes as witnesses, so enroll their roster on each inbox used.
 
 ```sh
 loki-relay-server enroll-nonce --root /path/to/relay-root \
-  --mailbox "$MAILBOX_HEX" --vault "$VAULT_HEX" --slot "$FROST_SLOT" \
-  --signing-key "$ED25519_PUBLIC_KEY_HEX" --quota-bytes 1048576
+  --mailbox "$MAILBOX_HEX" --vault "$VAULT_HEX" --threshold 2 \
+  --member "1:$KEY_1_HEX" --member "2:$KEY_2_HEX" --member "3:$KEY_3_HEX" \
+  --quota-bytes 1048576
 ```
 
 Enrollment installs the new policy in place, without deleting or reassigning any legacy
 claim. Legacy CIDs still block fresh receipts for that mailbox, regardless of who presents
-them. The relay reserves claim capacity separately from ordinary objects, using the existing
-mailbox and relay byte limits as ceilings for the claim ledger. Size the budgets for both
-ledgers; each claim consumes its record bytes plus a 512-byte row allowance. Legacy records
-also count against the claim budget. An enrollment that would exceed either ceiling fails
-without changing the root. A repeat with the same key can leave or increase its quota,
-but cannot replace that key or reset its usage. If a legacy ledger is already over budget,
-keep it intact and keep signing paused rather than creating an empty replacement.
-
-Restart the upgraded witnesses before resuming signing. The public configuration contains
-only endpoints and pins. A `read` field in an old witness file is ignored by signing clients;
-the provisioning tool can still use it to check the mailbox. Read capabilities no longer
-authorize claims. Do not downgrade or roll either witness back.
+them. Vaults enrolled under their bare vault ID by an older relay must enroll again; a CID a
+signing key claimed there stays claimed for that key. The relay reserves claim capacity
+separately from ordinary objects, using the existing mailbox and relay byte limits as ceilings
+for the claim ledger. Size the budgets for both ledgers; each claim consumes its record bytes
+plus a 512-byte row allowance. Legacy records also count against the claim budget. An enrollment
+that would exceed either ceiling fails without changing the root. A repeat with the same key can
+leave or increase its quota, but cannot replace that key or reset its usage. If a legacy ledger
+is already over budget, keep it intact and keep signing paused rather than creating an empty
+replacement.
 
 ## frostd behind TLS + CORS for the in-browser signer (`frostd-tls.sh`)
 
@@ -332,7 +387,8 @@ unverified body reads up to three seconds in a separate pool (four per TCP peer)
 The relay authenticates nonce claim headers before reserving witness body capacity.
 `/health` does not use the request or body pools, but shares the connection cap.
 The backend counts the socket peer, not `Forwarded` or `X-Forwarded-For`, so
-clients behind a proxy share its backend allowance. Enforce per-client connection
+clients behind a proxy share its backend allowance. The one exception is a witness's
+[`--open-enrollment proxied`](#automatic-enrollment) budget. Enforce per-client connection
 and body limits at the TLS proxy using a trusted client-address source established
 at that boundary, not forwarding headers supplied by clients.
 

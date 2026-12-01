@@ -37,6 +37,7 @@ pub enum ClientError {
     Receipt,
     Conflict,
     Cursor,
+    NotEnrolled,
 }
 
 impl ClientError {
@@ -54,6 +55,7 @@ impl ClientError {
             Self::Receipt => "receipt",
             Self::Conflict => "conflict",
             Self::Cursor => "cursor",
+            Self::NotEnrolled => "not_enrolled",
         }
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     Capability, Limits, RelayError, RelayResult, RelayStore, Role, StoredResult,
 };
 use loki_relay_protocol::{
-    nonce::ClaimProof,
+    nonce::{ClaimProof, Enrollment},
     types::{CreationResult, Id32, Object, Page},
 };
 use std::{
@@ -167,6 +167,13 @@ enum Command {
         ClaimProof,
         ReplySender<(bool, Vec<u8>)>,
     ),
+    EnrollOpen(
+        Id32,
+        Id32,
+        Enrollment,
+        Option<Vec<u8>>,
+        ReplySender<(bool, Vec<u8>)>,
+    ),
     Get(Id32, Id32, Capability, ReplySender<Vec<u8>>),
     Page(Id32, u64, u16, Capability, ReplySender<Page>),
     Stop,
@@ -253,6 +260,15 @@ impl DbHandle {
                         Command::ClaimNonce(mailbox, cid, challenge, wire, proof, reply) => {
                             let result =
                                 store.claim_nonce(mailbox, cid, challenge, &wire, &proof);
+                            complete(reply, result);
+                        }
+                        Command::EnrollOpen(mailbox, challenge, request, source, reply) => {
+                            let result = store.enroll_open(
+                                mailbox,
+                                challenge,
+                                &request,
+                                source.as_deref(),
+                            );
                             complete(reply, result);
                         }
                         Command::Get(mailbox, hash, capability, reply) => {
@@ -404,6 +420,18 @@ impl DbHandle {
         RelayStore::authenticate_committed_nonce(&self.root, mailbox, cid, challenge, record_hash, proof)
     }
 
+    pub(crate) fn authenticate_enrollment(
+        &self,
+        mailbox: Id32,
+        challenge: Id32,
+        request: &Enrollment,
+    ) -> RelayResult<bool> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(RelayError::StorageUnavailable);
+        }
+        RelayStore::authenticate_committed_enrollment(&self.root, mailbox, challenge, request)
+    }
+
     pub fn create(
         &self,
         mailbox: Id32,
@@ -481,6 +509,15 @@ impl DbHandle {
         self.admit_fresh(|reply| {
             Command::ClaimNonce(mailbox, cid, challenge, wire, proof, reply)
         })
+    }
+    pub fn enroll_open(
+        &self,
+        mailbox: Id32,
+        challenge: Id32,
+        request: Enrollment,
+        source: Option<Vec<u8>>,
+    ) -> RelayResult<DbReply<(bool, Vec<u8>)>> {
+        self.admit_fresh(|reply| Command::EnrollOpen(mailbox, challenge, request, source, reply))
     }
     pub fn page(
         &self,

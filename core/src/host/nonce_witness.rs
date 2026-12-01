@@ -1,6 +1,6 @@
 use std::{io::Read, path::Path};
-use loki_relay_client::RelayHttp;
-use loki_relay_protocol::types::{RelayPin, RelayRoute};
+use loki_relay_client::{ClientError, RelayHttp};
+use loki_relay_protocol::{nonce::VaultRoster, types::{RelayPin, RelayRoute}};
 use crate::setup_transport::Identity;
 use crate::signing_session::{NonceWitness, WitnessPins};
 use zeroize::Zeroizing;
@@ -11,6 +11,33 @@ pub struct WitnessConfig {
     pub key: [u8; 32],
     pub run: [u8; 32],
     pub mailbox: [u8; 32],
+}
+
+pub(super) const NOT_ENROLLED: &str = "a nonce witness has not enrolled this vault's signers";
+pub(super) const UNREACHABLE: &str = "a nonce witness could not be reached";
+
+/// Why a vault's signers are not enrolled at both witnesses yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnrollFailure { Closed, Full, Unreachable, Refused }
+
+impl EnrollFailure {
+    fn of(error: &ClientError) -> Self {
+        match error {
+            ClientError::Identity | ClientError::Config => Self::Closed,
+            ClientError::Capacity => Self::Full,
+            ClientError::Transport | ClientError::Storage => Self::Unreachable,
+            _ => Self::Refused,
+        }
+    }
+
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Closed => "This vault can’t pay yet: a nonce witness doesn’t accept automatic enrollment. Ask its operator to enroll this vault’s signers.",
+            Self::Full => "This vault can’t pay yet: a nonce witness is at its enrollment limit. LokiSigner keeps trying; ask its operator if this lasts.",
+            Self::Unreachable => "This vault can’t pay yet: LokiSigner couldn’t reach a nonce witness to enroll its signers. It keeps trying.",
+            Self::Refused => "This vault can’t pay yet: a nonce witness refused to enroll its signers. Ask its operator.",
+        }
+    }
 }
 
 pub(super) struct RelayWitness {
@@ -76,6 +103,33 @@ impl RelayWitness {
         })
     }
 
+    /// Enrolls every signer of the confirmed roster at both witnesses. Repeating it is harmless.
+    pub(super) fn enroll(&self, roster: &VaultRoster, identity: &Identity) -> Result<(), EnrollFailure> {
+        let mut failed = None;
+        for (index, route) in self.routes.iter().enumerate() {
+            let (attempt, witness) = (&self.attempt, index + 1);
+            match self.runtime.block_on(self.http.enroll_nonce_vault(route, |challenge| {
+                identity.nonce_enrollment(roster.clone(), &route.pin, route.mailbox, challenge)
+            })) {
+                Ok(created) => eprintln!("{attempt}: witness {witness} enrollment {}", if created { "accepted" } else { "already in place" }),
+                Err(error) => {
+                    eprintln!("{attempt}: witness {witness} enrollment error: {}", error.code());
+                    failed = failed.or(Some(EnrollFailure::of(&error)));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Names the witness pair and vault an enrollment was accepted for.
+    pub(super) fn enrolled_as(&self, roster: &VaultRoster) -> [u8; 64] {
+        let mut name = [0; 64];
+        name[..32].copy_from_slice(&crate::signing_session::witness_fingerprint(self.pins()));
+        name[32..].copy_from_slice(&roster.id());
+        name
+    }
+
+    /// `vault` is the confirmed roster's witness ID.
     pub(super) fn authorize(mut self, vault: [u8; 32], identity: &Identity) -> Result<Self, String> {
         let secret = Zeroizing::new(identity.to_secret_bytes());
         self.claimant = Some((vault, Identity::from_secret_bytes(&secret[..])?));
@@ -100,8 +154,17 @@ impl NonceWitness for RelayWitness {
                 identity.nonce_claim_proof(*vault, &route.pin, route.mailbox, cid, challenge, record)
             }))
                 .map_err(|e| {
-                    eprintln!("payment {attempt}: relay nonce claim error from witness {witness}");
-                    format!("nonce witness claim: {e}")
+                    let reason = match e {
+                        ClientError::NotEnrolled => "not enrolled",
+                        ClientError::Transport => "unreachable",
+                        _ => e.code(),
+                    };
+                    eprintln!("payment {attempt}: relay nonce claim error from witness {witness}: {reason}");
+                    match e {
+                        ClientError::NotEnrolled => format!("nonce witness claim: {NOT_ENROLLED}"),
+                        ClientError::Transport => format!("nonce witness claim: {UNREACHABLE}"),
+                        _ => format!("nonce witness claim: {e}"),
+                    }
                 })?;
             eprintln!("payment {attempt}: relay received nonce claim response from witness {witness}: {}", if created { "accepted" } else { "duplicate" });
             if !created { return Err("nonce already claimed; start a new signing attempt".into()); }

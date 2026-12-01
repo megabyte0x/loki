@@ -631,7 +631,7 @@ fn commit(args: &[String]) -> Result<(), String> {
     let own = member.identity.public().id;
     let identity =
         loki_poc::setup_transport::Identity::from_secret_bytes(&member.identity.to_secret_bytes())?;
-    let relays = two_relays(args, None)?;
+    let relays = two_relays(args, &member, None)?;
     let session = SigningSession::begin_sealed(
         &owner.join("signing"),
         context.clone(),
@@ -719,6 +719,7 @@ fn package(args: &[String]) -> Result<(), String> {
 struct TwoRelays {
     own: Vec<OwnerInbox>,
     identity: loki_relay_client::CommIdentity,
+    /// The roster's witness ID.
     vault: [u8; 32],
     http: RelayHttp,
     runtime: RelayRuntime,
@@ -758,7 +759,7 @@ impl NonceWitness for TwoRelays {
 }
 
 #[cfg(feature = "relay-communication")]
-fn two_relays(args: &[String], original: Option<WitnessPins>) -> Result<TwoRelays, String> {
+fn two_relays(args: &[String], member: &MemberState, original: Option<WitnessPins>) -> Result<TwoRelays, String> {
     let root = Path::new(&args[0]);
     let loaded = loki_poc::relay_member::load(root, Path::new(&args[1]), Path::new(&args[2]))
         .map_err(|e| e.to_string())?;
@@ -807,7 +808,7 @@ fn two_relays(args: &[String], original: Option<WitnessPins>) -> Result<TwoRelay
     {
         return Err("two distinct reachable configured relays required for nonce safety".into());
     }
-    Ok(TwoRelays { own, identity: loaded.identity, vault: loaded.roster.vault, http, runtime })
+    Ok(TwoRelays { own, identity: loaded.identity, vault: member.roster.witness_roster().id(), http, runtime })
 }
 
 #[cfg(feature = "relay-communication")]
@@ -897,7 +898,7 @@ fn approve(args: &[String], reviewed_token: bool) -> Result<(), String> {
         confirm(&intent, reviewed.summary(), member.network)?;
     }
     let original = session.witness_pins().ok_or("missing original witnesses; start a new signing attempt")?;
-    let mut relays = two_relays(args, Some(original))?;
+    let mut relays = two_relays(args, &member, Some(original))?;
     session.publish_approved_secured_to_roster(
         reviewed,
         &peer,

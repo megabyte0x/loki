@@ -903,12 +903,17 @@ fn spawn_dkg(st: Shared, vault: String, data: std::path::PathBuf, pass: Zeroizin
     tokio::spawn(async move {
         let running = st.clone();
         let finished_vault = vault.clone();
+        let (enroll_data, enroll_pass) = (data.clone(), pass.clone());
         let result = blocking(move || run_background(st, &data, &pass, &vault)).await;
         if let Ok(mut active) = running.active_dkgs.lock() {
             active.remove(&finished_vault);
         }
         if result.0 != StatusCode::OK {
             eprintln!("ceremony DKG: {}", result.1 .0);
+        } else if dir(&enroll_data, &finished_vault).is_ok_and(|d| d.exists("vault.sealed")) {
+            if let Err(error) = super::payment::watch_enrollment(&running, &enroll_data, &enroll_pass, &finished_vault) {
+                eprintln!("ceremony witness enrollment: {error}");
+            }
         }
     });
 }

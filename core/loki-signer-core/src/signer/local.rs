@@ -733,8 +733,22 @@ impl<SE: SecureElement> LocalSigner<SE> {
         record: &[u8],
     ) -> Result<loki_relay_protocol::nonce::ClaimProof, SignerError> {
         let identity = self.identity.as_ref().ok_or(SignerError::NotReady)?;
+        let roster = self.confirmed_roster().ok_or(SignerError::NotReady)?;
         let pin = loki_relay_protocol::types::RelayPin { key, run };
-        Ok(identity.nonce_claim_proof(self.vault_id, &pin, mailbox, cid, challenge, record))
+        Ok(identity.nonce_claim_proof(roster.witness_roster().id(), &pin, mailbox, cid, challenge, record))
+    }
+
+    /// This member's request that one witness enroll every signer of the confirmed roster.
+    pub fn nonce_enrollment(
+        &self,
+        (key, run, mailbox): ([u8; 32], [u8; 32], [u8; 32]),
+        challenge: [u8; 32],
+    ) -> Result<loki_relay_protocol::nonce::Enrollment, SignerError> {
+        self.require_ready()?;
+        let identity = self.identity.as_ref().ok_or(SignerError::NotReady)?;
+        let roster = self.confirmed_roster().ok_or(SignerError::NotReady)?;
+        let pin = loki_relay_protocol::types::RelayPin { key, run };
+        Ok(identity.nonce_enrollment(roster.witness_roster(), &pin, mailbox, challenge))
     }
 
     pub fn set_approval_policy(&mut self, approval: ApprovalPolicy) {

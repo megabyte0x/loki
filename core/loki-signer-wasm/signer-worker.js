@@ -48,12 +48,40 @@ async function claimAtWitnesses(signer, witnesses, attemptHex, spend, packageHex
     const challenge = toHex(crypto.getRandomValues(new Uint8Array(32)));
     const proof = signer.nonceClaimProof(w.key, w.run, w.mailbox, cid, record, challenge);
     const created = await claimNonce(w.endpoint, w.key, w.run, w.mailbox, cid, record, challenge, proof)
-      .catch(() => { throw new Error("An original nonce witness is unavailable; start a new signing attempt"); });
+      .catch((e) => {
+        throw new Error(/: not enrolled$/.test(e.message)
+          ? "A nonce witness hasn't enrolled this vault's signers; ask the witness operator"
+          : "An original nonce witness is unavailable; start a new signing attempt");
+      });
     if (!created) {
       throw new Error("This nonce was already claimed at a nonce witness; start a new signing attempt");
     }
   }
   signer.nonceClaimed(cid, record);
+}
+
+// Enrolls every signer of the open vault at both witnesses, unless that already succeeded here for
+// this pair. It never repeats a success: a witness that lost its record must refuse claims.
+async function ensureEnrolled(signer, vaultHex, witnesses) {
+  if (!Array.isArray(witnesses) || witnesses.length !== 2) {
+    throw new Error("This signer has no nonce witnesses configured, so it cannot sign");
+  }
+  const key = JSON.stringify(["witness-enrolled", await vaultPathId(vaultHex), signer.frostdPubkey(), witnesses.map(({ key, run, mailbox }) => [key, run, mailbox])]);
+  if ((await paymentRecord(key)).enrolled) return;
+  const { enrollVault } = await loadTransport();
+  for (const w of witnesses) {
+    const challenge = toHex(crypto.getRandomValues(new Uint8Array(32)));
+    const request = signer.nonceEnrollment(w.key, w.run, w.mailbox, challenge);
+    await enrollVault(w.endpoint, w.key, w.run, w.mailbox, challenge, request).catch((e) => {
+      const why = /enrollment closed$/.test(e.message)
+        ? "a nonce witness doesn't accept automatic enrollment; ask its operator to enroll this vault's signers"
+        : /enrollment full$/.test(e.message)
+          ? "a nonce witness is at its enrollment limit; try again later or ask its operator"
+          : "a nonce witness could not be reached or refused to enroll this vault's signers; try again";
+      throw new Error(`This vault can't pay yet: ${why}`);
+    });
+  }
+  await paymentRecord(key, { enrolled: true });
 }
 
 const TESTNET_NU5_HEIGHT = 1_842_420;
@@ -182,6 +210,7 @@ async function joinCeremony(signer, p) {
     frostdUrl,
     sessionId: session.session_id,
     coordinatorPeer: session.coordinator_peer,
+    nonceWitnesses: p.nonceWitnesses,
     pollMs: p.pollMs,
     maxTicks: p.maxTicks,
   });
@@ -216,6 +245,8 @@ async function driveDkg(signer, p) {
     if (!ready) await sleep(pollMs);
   }
   if (!ready) throw new Error("DKG did not reach active before the deadline");
+  // The vault is active either way: any member can enroll it, and approving a payment retries.
+  await ensureEnrolled(signer, vaultHex, p.nonceWitnesses).catch((e) => console.warn(e.message));
   return { vault: vref.vault_id, address: signer.vaultAddress() };
 }
 
@@ -587,6 +618,7 @@ async function drivePayment(signer, p, witnessPinsPath) {
     throw new Error("This signer has no nonce witnesses configured, so it cannot sign");
   }
   const vault = await openVault(signer, vaultHex);
+  await ensureEnrolled(signer, vaultHex, p.nonceWitnesses);
   const control = await frostdClient(signer, p);
   const { controlSessionId, notice: announced, start } = await findPayment(signer, control, vault, p);
   const pins = JSON.stringify(p.nonceWitnesses.map(({ key, run, mailbox }) => ({ key, run, mailbox })));

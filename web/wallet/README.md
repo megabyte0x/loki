@@ -359,7 +359,7 @@ What a deploy must provide on the signer server (`serve.mjs` env):
 | `LOKI_WALLET_ORIGIN` | the one wallet origin allowed to frame and message the signer (`frame-ancestors`, postMessage check) |
 | `LOKI_FROSTD_URL` | the frostd relay the signer logs in to. It is shown to the member and not settable from the wallet page. One relay only. |
 | `LOKI_RP_ID` | WebAuthn rpId. It **must stay the same across deploys** or passkeys stop unlocking. |
-| `LOKI_NONCE_WITNESSES` | the two nonce-witness routes every signature is claimed at (the native `--nonce-witnesses` file). Both witnesses must [enroll each vault signer](../../communication/deploy/README.md#nonce-witness-enrollment-and-upgrades); `config.json` serves only endpoints and pins. |
+| `LOKI_NONCE_WITNESSES` | the two nonce-witness routes every signature is claimed at (the native `--nonce-witnesses` file). Members [enroll each new vault](../../communication/deploy/README.md#automatic-enrollment) at both witnesses, which must serve with `--open-enrollment` or have their operator enroll it; `config.json` serves only endpoints and pins. |
 | `LOKI_NETWORK` | `testnet` (default) or `regtest`; mainnet is refused at startup. A regtest stack **must** set `regtest`, or LokiSigner is told testnet. |
 | `LOKI_LIGHTWALLETD_URL` | the lightwalletd native members sync from |
 | `LOKI_LIGHTWALLETD_GRPCWEB_URL` | lightwalletd behind gRPC-web + CORS for the signer origin (`communication/deploy/lightwalletd-grpcweb.sh`); the browser signer scans the chain through it for its vault balance and history |
@@ -413,6 +413,12 @@ the signer origin at `/approve-payment`. Review the request there if prompted. W
 transaction is ready, open the signer tab to check the transaction details and verify with a passkey or
 passphrase. The wallet's embedded signer cannot approve the terms or collect the signing
 credential for a payment. Keep the wallet tab open while reviewing and signing.
+
+The browser signer asks both witnesses to enroll the vault when setup completes, and again before
+approving a payment until both accept. Any one member's request enrolls every signer, native and
+browser. If a witness still hasn't accepted the vault, approval stops before anything is signed and
+the error says whether enrollment is closed, full or unreachable. A native proposer gets the same
+answer before a payment is drafted.
 
 Before the first payment approval and after a witness identity changes, the signer asks for the
 [independently supplied witness fingerprint](../../core/signer-app/README.md#verify-the-witness-pair)

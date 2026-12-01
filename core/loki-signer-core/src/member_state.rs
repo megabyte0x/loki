@@ -201,6 +201,15 @@ impl Roster {
         })
     }
 
+    /// The signers a nonce witness enrolls for this vault.
+    pub fn witness_roster(&self) -> loki_relay_protocol::nonce::VaultRoster {
+        loki_relay_protocol::nonce::VaultRoster {
+            vault: self.vault,
+            threshold: self.threshold,
+            keys: self.members.values().map(|member| member.signing).collect(),
+        }
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         if let Some(version) = self.setup_version {
             let mut hash = Params::new()

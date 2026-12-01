@@ -1,6 +1,6 @@
 use crate::{
     canonical::{self, Value},
-    types::{Id32, RelayPin},
+    types::{Id32, RelayPin, MAX_MEMBERS},
     WireError, WireResult,
 };
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ pub const CLAIM_PROOF_LEN: usize = 130;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Claimant {
+    /// `VaultRoster::id`, not the raw vault ID: it commits to every slot's key.
     pub vault: Id32,
     pub slot: u16,
     pub key: Id32,
@@ -159,4 +160,165 @@ pub fn signature_input(body: &[u8]) -> WireResult<Vec<u8>> {
     input.extend_from_slice(&length.to_be_bytes());
     input.extend_from_slice(body);
     Ok(input)
+}
+
+/// The member-confirmed signers of one vault, keyed by slot 1..=n.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultRoster {
+    pub vault: Id32,
+    pub threshold: u16,
+    pub keys: Vec<Id32>,
+}
+
+pub const MAX_ENROLLMENT: usize = 2 + 64 + 36 + 32 * MAX_MEMBERS as usize;
+
+impl VaultRoster {
+    pub fn validate(&self) -> WireResult<()> {
+        let count = self.keys.len();
+        if self.vault == [0; 32]
+            || self.threshold < 2
+            || usize::from(self.threshold) >= count
+            || count > usize::from(MAX_MEMBERS)
+            || (1..count).any(|i| self.keys[..i].contains(&self.keys[i]))
+        {
+            return Err(WireError::Schema);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = self.vault.to_vec();
+        raw.extend_from_slice(&self.threshold.to_be_bytes());
+        raw.extend_from_slice(&(self.keys.len() as u16).to_be_bytes());
+        for key in &self.keys {
+            raw.extend_from_slice(key);
+        }
+        raw
+    }
+
+    fn decode(raw: &[u8]) -> WireResult<Self> {
+        if raw.len() < 36 || (raw.len() - 36) % 32 != 0 {
+            return Err(WireError::Bounds);
+        }
+        let count = u16::from_be_bytes([raw[34], raw[35]]);
+        if usize::from(count) != (raw.len() - 36) / 32 {
+            return Err(WireError::Schema);
+        }
+        let roster = Self {
+            vault: raw[..32].try_into().unwrap(),
+            threshold: u16::from_be_bytes([raw[32], raw[33]]),
+            keys: raw[36..].chunks_exact(32).map(|key| key.try_into().unwrap()).collect(),
+        };
+        roster.validate()?;
+        Ok(roster)
+    }
+
+    /// The name a witness files this vault under. It commits to the vault, threshold and every
+    /// slot's key, so no other roster can occupy it.
+    pub fn id(&self) -> Id32 {
+        let mut hash = Sha256::new();
+        hash.update(b"Loki_Relay_NonceVault_v1\0");
+        hash.update(self.encode());
+        hash.finalize().into()
+    }
+}
+
+/// One roster member's signed request to enroll every signer of its vault at one witness mailbox.
+pub struct Enrollment {
+    pub roster: VaultRoster,
+    pub slot: u16,
+    pub signature: [u8; 64],
+}
+
+impl Enrollment {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut raw = self.slot.to_be_bytes().to_vec();
+        raw.extend_from_slice(&self.signature);
+        raw.extend_from_slice(&self.roster.encode());
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> WireResult<Self> {
+        if raw.len() < 66 || raw.len() > MAX_ENROLLMENT {
+            return Err(WireError::Bounds);
+        }
+        let enrollment = Self {
+            slot: u16::from_be_bytes([raw[0], raw[1]]),
+            signature: raw[2..66].try_into().unwrap(),
+            roster: VaultRoster::decode(&raw[66..])?,
+        };
+        enrollment.signer()?;
+        Ok(enrollment)
+    }
+
+    pub fn signer(&self) -> WireResult<Id32> {
+        usize::from(self.slot)
+            .checked_sub(1)
+            .and_then(|index| self.roster.keys.get(index))
+            .copied()
+            .ok_or(WireError::Schema)
+    }
+}
+
+pub fn enrollment_input(
+    roster: &VaultRoster,
+    slot: u16,
+    pin: &RelayPin,
+    mailbox: Id32,
+    challenge: Id32,
+) -> Vec<u8> {
+    let mut input = b"Loki_Relay_NonceEnroll_v1\0".to_vec();
+    input.extend_from_slice(&slot.to_be_bytes());
+    for field in [roster.id(), pin.key, pin.run, mailbox, challenge] {
+        input.extend_from_slice(&field);
+    }
+    input
+}
+
+const ENROLLED_DOMAIN: &[u8] = b"Loki_Relay_NonceEnrolled_v1\0";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrollmentReceipt {
+    pub pin: RelayPin,
+    pub mailbox: Id32,
+    pub vault: Id32,
+    pub challenge: Id32,
+    pub created: bool,
+}
+
+impl EnrollmentReceipt {
+    pub fn encode(&self) -> WireResult<Vec<u8>> {
+        canonical::encode(&Value::Array(vec![
+            Value::Integer(1.into()),
+            Value::Bytes(self.pin.key.to_vec()),
+            Value::Bytes(self.pin.run.to_vec()),
+            Value::Bytes(self.mailbox.to_vec()),
+            Value::Bytes(self.vault.to_vec()),
+            Value::Bytes(self.challenge.to_vec()),
+            Value::Integer(u64::from(self.created).into()),
+        ]))
+    }
+
+    pub fn signature_input(body: &[u8]) -> WireResult<Vec<u8>> {
+        let length = u32::try_from(body.len()).map_err(|_| WireError::Bounds)?;
+        let mut input = ENROLLED_DOMAIN.to_vec();
+        input.extend_from_slice(&length.to_be_bytes());
+        input.extend_from_slice(body);
+        Ok(input)
+    }
+
+    /// Returns the witness's signature over exactly the expected receipt body.
+    pub fn expect(&self, raw: &[u8]) -> WireResult<(Vec<u8>, [u8; 64])> {
+        let Value::Array(parts) = canonical::decode(raw, 512)? else {
+            return Err(WireError::Schema);
+        };
+        let [Value::Bytes(body), Value::Bytes(signature)] = parts.as_slice() else {
+            return Err(WireError::Schema);
+        };
+        if *body != self.encode()? {
+            return Err(WireError::Schema);
+        }
+        let signature = signature.as_slice().try_into().map_err(|_| WireError::Schema)?;
+        Ok((Self::signature_input(body)?, signature))
+    }
 }

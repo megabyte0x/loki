@@ -695,10 +695,13 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     final sync = id == null ? null : relaySync[id];
     if (sync == null) return null;
     final c = context.colors;
-    final failing = sync['last_error'] != null;
+    final witnessError = sync['witness_error'];
+    final failing = sync['last_error'] != null || witnessError != null;
     final last = sync['last_ok_at'];
     final String text;
-    if (failing) {
+    if (sync['last_error'] == null && witnessError is String) {
+      text = sanitizeLine(witnessError);
+    } else if (failing) {
       text = 'Relay unreachable. Retrying…';
     } else if (sync['in_progress'] == true && last == null) {
       text = 'Syncing with the relay…';
@@ -718,7 +721,12 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
           size: 12,
           color: failing ? c.gold : c.muted,
         ),
-        Text(text, style: lokiSans(10, color: failing ? c.gold : c.muted)),
+        Flexible(
+          child: Text(
+            text,
+            style: lokiSans(10, color: failing ? c.gold : c.muted),
+          ),
+        ),
       ],
     );
   }

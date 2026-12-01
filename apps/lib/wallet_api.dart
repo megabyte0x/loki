@@ -141,6 +141,9 @@ const _failureSentences = <String, String>{
   'approval_timeout': 'Another member did not answer the payment request in time.',
   'refused': 'A member refused the payment.',
   'share_deadline': 'The signing round timed out waiting for members.',
+  'witness_not_enrolled':
+      'A nonce witness has not enrolled this vault’s signers. Ask the witness operator.',
+  'witness_unreachable': 'A member’s signer could not reach a nonce witness.',
 };
 
 String? describeError(String? code, String? text) {

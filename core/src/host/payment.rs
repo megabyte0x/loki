@@ -10,6 +10,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use loki_relay_protocol::nonce::VaultRoster;
 use orchard::keys::FullViewingKey;
 use rand_core::{OsRng, RngCore};
 use reddsa_frost::frost::redpallas as frost;
@@ -128,7 +129,7 @@ struct Payment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FailureReason { ApprovalTimeout, Refused, ShareDeadline }
+enum FailureReason { ApprovalTimeout, Refused, ShareDeadline, WitnessNotEnrolled, WitnessUnreachable }
 
 impl FailureReason {
     fn peer_end(self) -> ApprovalEnd {
@@ -136,6 +137,7 @@ impl FailureReason {
             Self::ApprovalTimeout => ApprovalEnd::PeerTimeout,
             Self::Refused => ApprovalEnd::PeerRefused,
             Self::ShareDeadline => ApprovalEnd::ShareDeadline,
+            Self::WitnessNotEnrolled | Self::WitnessUnreachable => ApprovalEnd::Failed,
         }
     }
 
@@ -144,7 +146,16 @@ impl FailureReason {
             Self::ApprovalTimeout => "Another member did not answer the payment request in time.",
             Self::Refused => "Another member refused the payment.",
             Self::ShareDeadline => "The signing round timed out waiting for members.",
+            Self::WitnessNotEnrolled => "A nonce witness hasn’t enrolled this vault’s signers. Ask the witness operator.",
+            Self::WitnessUnreachable => "A member’s signer couldn’t reach a nonce witness.",
         }
+    }
+
+    fn from_error(error: &str) -> Option<Self> {
+        use super::nonce_witness::{NOT_ENROLLED, UNREACHABLE};
+        if error.contains(NOT_ENROLLED) { Some(Self::WitnessNotEnrolled) }
+        else if error.contains(UNREACHABLE) { Some(Self::WitnessUnreachable) }
+        else { None }
     }
 }
 
@@ -1436,6 +1447,7 @@ pub(super) async fn balance(State(st): State<Shared>, Json(body): Json<Value>) -
         let vault = required(&body, "vault")?;
         let mode = if body["retry_touch_id"].as_bool() == Some(true) { VaultOpen::Retry } else { VaultOpen::Read };
         let v = load_vault_for_view(&st, &data, &pass, vault, mode)?;
+        watch_enrollment(&st, &data, &pass, vault)?;
         let (w, _, _) = wallet(&st, &data, &pass, vault, &v)?;
         let s = w.spendability()?;
         let largest = s.spendable_notes.first().copied();
@@ -1449,6 +1461,7 @@ pub(super) async fn balance(State(st): State<Shared>, Json(body): Json<Value>) -
             "max_inputs": MAX_INPUTS, "max_payment_zat": max_payment, "max_payment_fee_zat": fee,
             "confirmations_required": s.confirmations_required, "scanned_height": s.scanned_height,
             "chain_trust": PROVIDER_REPORTED,
+            "witness_error": enrollment_error(&st, vault),
         }))
     })
     .await
@@ -1511,6 +1524,7 @@ pub(super) const TOO_MANY_NOTES: &str = "payment needs more Ironwood notes than 
 fn draft_scanned(st: &Shared, data: &Path, pass: &str, body: &Value) -> Result<Value, String> {
     let vault = required(body, "vault")?;
     let v = load_vault(st, data, pass, vault)?;
+    require_enrolled(st, data, pass, vault, &v)?;
     let (w, _, _) = wallet(st, data, pass, vault, &v)?;
     let _guard = st.payment.lock().map_err(|e| e.to_string())?;
     draft_locked(st, data, pass, body, v, w)
@@ -1555,9 +1569,10 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
         Err(e) => return e,
     };
     blocking(move || {
-        let guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&st, &data, &pass, &vault)?;
+        require_enrolled(&st, &data, &pass, &vault, &v)?;
+        let guard = st.payment.lock().map_err(|e| e.to_string())?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot || p.phase != "draft" {
             return Err("only the proposer can publish a draft".into());
@@ -1753,6 +1768,10 @@ fn ensure_worker_with_signer(
 fn record_failure(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &str, error: String,
     reason: Option<FailureReason>,
 ) {
+    let (error, reason) = match FailureReason::from_error(&error) {
+        Some(witness) if reason.is_none() => (witness.peer_message().to_owned(), Some(witness)),
+        _ => (error, reason),
+    };
     let Ok(mut p) = read_payment(data, pass, vault, attempt) else { return };
     if matches!(p.phase.as_str(), "signing" | "ready" | "signed")
         && !payment_dir(data, vault).is_ok_and(|dir| dir.exists(&refused_file(attempt))) {
@@ -1760,6 +1779,8 @@ fn record_failure(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &s
             Some(FailureReason::ApprovalTimeout) => PaymentFailure::ApprovalTimeout,
             Some(FailureReason::Refused) => PaymentFailure::Refused,
             Some(FailureReason::ShareDeadline) => PaymentFailure::ShareDeadline,
+            Some(FailureReason::WitnessNotEnrolled) => PaymentFailure::WitnessNotEnrolled,
+            Some(FailureReason::WitnessUnreachable) => PaymentFailure::WitnessUnreachable,
             None => PaymentFailure::Other,
         }));
     }
@@ -2068,7 +2089,7 @@ fn sign_with_opened(
     attempt: Option<Arc<ApprovalAttempt>>,
 ) -> Result<(), RoundError> {
     let witness = super::nonce_witness::RelayWitness::for_member(st, &p.attempt)?
-        .authorize(hex32(&p.vault)?, &v.identity)?;
+        .authorize(witness_roster(&p.vault, v)?.id(), &v.identity)?;
     let coordinator = p.coordinator.as_ref().ok_or("missing sealed signing coordinator; create a fresh payment")?.public(0)?;
     let mut tx = payment_relay(st, &v.identity, false)?;
     let ch = tx
@@ -2693,7 +2714,8 @@ pub(super) struct ControlStatus {
 
 fn control_status(st: &AppState, vault: &str) -> Value {
     let status = st.control_status.lock().ok().and_then(|all| all.get(vault).cloned()).unwrap_or_default();
-    json!({"in_progress": status.in_progress, "last_ok_at": status.last_ok_at, "last_error": status.last_error})
+    json!({"in_progress": status.in_progress, "last_ok_at": status.last_ok_at, "last_error": status.last_error,
+        "witness_error": enrollment_error(st, vault)})
 }
 
 fn set_control_status(st: &AppState, vault: &str, change: impl FnOnce(&mut ControlStatus)) {
@@ -2702,7 +2724,93 @@ fn set_control_status(st: &AppState, vault: &str, change: impl FnOnce(&mut Contr
 
 const CONTROL_EVERY: Duration = Duration::from_secs(3);
 
+fn witness_roster(vault: &str, v: &Vault<impl Sized>) -> Result<VaultRoster, String> {
+    Ok(VaultRoster {
+        vault: hex32(vault)?,
+        threshold: v.threshold,
+        keys: v.peers.values().map(|peer| peer.signing).collect(),
+    })
+}
+
+/// The record that a witness pair accepted this roster. Each pair keeps its own, so moving to a new
+/// pair and back still knows the first one accepted.
+fn enrolled_file(name: &[u8; 64]) -> String {
+    format!("witness-enrolled-{}.sealed", blake3::hash(name).to_hex())
+}
+
+/// Enrolls the vault's signers at both witnesses unless that already succeeded for this pair. It
+/// does not repeat a recorded success: a witness that has lost its record must refuse claims, not
+/// start over. The record's name says all it needs to, so one that can't be opened still counts.
+fn require_enrolled(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault<impl Sized>) -> Result<(), String> {
+    let roster = witness_roster(vault, v)?;
+    let witness = super::nonce_witness::RelayWitness::for_member(st, &format!("vault {}", &vault[..8.min(vault.len())]))?;
+    let name = witness.enrolled_as(&roster);
+    let dir = member_dir(data, vault)?;
+    let file = enrolled_file(&name);
+    let known = dir.exists(&file)
+        || st.witness_enrollment.lock().is_ok_and(|all| all.get(vault) == Some(&Ok(name)));
+    let result = if known { Ok(name) } else {
+        witness.enroll(&roster, &v.identity).map(|()| name).map_err(|failure| failure.message())
+    };
+    if let Ok(mut all) = st.witness_enrollment.lock() { all.insert(vault.to_owned(), result); }
+    if result.is_ok() && !known {
+        // Both witnesses accepted, so the vault can pay whether or not this device can record it.
+        match dir.write_sealed(&file, &name, pass) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => eprintln!(
+                "vault {}: both witnesses enrolled this vault, but LokiSigner couldn't save that ({}); it will ask them again after a restart",
+                &vault[..8.min(vault.len())], e.kind()),
+            _ => {}
+        }
+    }
+    result.map(|_| ()).map_err(str::to_owned)
+}
+
+fn enrollment_error(st: &AppState, vault: &str) -> Option<&'static str> {
+    st.witness_enrollment.lock().ok()?.get(vault).copied()?.err()
+}
+
+const ENROLL_EVERY: Duration = Duration::from_secs(15);
+const ENROLL_EVERY_MAX: Duration = Duration::from_secs(300);
+
+/// Retries enrollment in the background until both witnesses accept it.
+pub(super) fn watch_enrollment(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    if st.witness_enrollment.lock().map_err(|e| e.to_string())?.get(vault).is_some_and(Result::is_ok) {
+        return Ok(());
+    }
+    let key = format!("enroll/{vault}");
+    if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) {
+        return Ok(());
+    }
+    let st = st.clone();
+    let data = data.to_owned();
+    let pass = Zeroizing::new(pass.to_owned());
+    let vault = vault.to_owned();
+    tokio::spawn(async move {
+        let _active = ActivePayment { st: &st, key };
+        let mut wait = ENROLL_EVERY;
+        while !st.is_stopping() && st.session.read().await.is_some() {
+            let (state, data, pass, id) = (st.clone(), data.clone(), pass.clone(), vault.clone());
+            let round = tokio::task::spawn_blocking(move || {
+                let v = load_vault_with(&state, &data, &pass, &id, |_, _, _, _| Ok(()))?;
+                require_enrolled(&state, &data, &pass, &id, &v)
+            }).await;
+            match round {
+                Ok(Ok(())) => { native_event!(&st, Event::WitnessesEnrolled); break; }
+                Ok(Err(_)) => native_event!(&st, Event::WitnessEnrollmentFailed),
+                Err(_) => break,
+            }
+            tokio::select! {
+                _ = st.wait_for_stop() => break,
+                _ = tokio::time::sleep(wait) => {},
+            }
+            wait = (wait * 2).min(ENROLL_EVERY_MAX);
+        }
+    });
+    Ok(())
+}
+
 fn watch_control(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    watch_enrollment(st, data, pass, vault)?;
     let key = format!("control/{vault}");
     if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) {
         return Ok(());

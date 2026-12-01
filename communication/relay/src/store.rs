@@ -4,7 +4,7 @@ use loki_relay_protocol::{
     challenge::{self, ChallengeResponse},
     envelope,
     http::{decode_append_update, decode_creation, NamespaceAction},
-    nonce::{self, Claimant, ClaimProof, NonceReceipt},
+    nonce::{self, ClaimProof, Claimant, Enrollment, EnrollmentReceipt, NonceReceipt, VaultRoster},
     receipt,
     types::{CreationResult, Id32, Object, ReceiptBody, RelayPin, MAX_MEMBERS},
 };
@@ -22,6 +22,12 @@ const OBJECT_SCHEMA: &str =
 const NONCE_SCHEMA: &str =
     "-- First-writer-wins nonce claims survive relay restarts for the lifetime of this root.\n";
 const NONCE_ROW_BYTES: u64 = 512;
+/// Claim budget each signer gets from an HTTP enrollment; the operator can raise it.
+const OPEN_SIGNER_QUOTA: u64 = 256 * 1024;
+/// HTTP enrollments share this fraction of the claim ceilings; the rest is the operator's.
+const OPEN_FRACTION: u64 = 2;
+/// The fraction of the HTTP allowance one caller address can hold.
+const SOURCE_FRACTION: u64 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
@@ -166,29 +172,131 @@ fn authenticate_nonce(
     record_hash: Id32,
     proof: &ClaimProof,
 ) -> RelayResult<(u64, u64)> {
-    let enrolled: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nonce_claimants')",
-        [],
-        |r| r.get(0),
+    let who = proof.claimant;
+    verify_member(
+        &who.key,
+        &nonce::claim_input_for_hash(who, pin, mailbox, cid, challenge, record_hash),
+        &proof.signature,
     )?;
-    if !enrolled || !permits_nonce_history(connection, mailbox)? {
+    if !claimants_installed(connection)? {
+        return Err(RelayError::NotEnrolled);
+    }
+    if !permits_nonce_history(connection, mailbox)? {
         return Err(RelayError::Capability);
     }
-    let who = proof.claimant;
-    let accounting = connection.query_row(
+    connection.query_row(
         "SELECT used_bytes,quota FROM nonce_claimants WHERE mailbox=?1 AND vault=?2 AND slot=?3 AND signing_key=?4",
         params![mailbox.as_slice(), who.vault.as_slice(), who.slot, who.key.as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?.ok_or(RelayError::Capability)?;
-    ed25519_dalek::VerifyingKey::from_bytes(&who.key)
+    ).optional()?.ok_or(RelayError::NotEnrolled)
+}
+
+fn committed_pin(connection: &Connection) -> RelayResult<RelayPin> {
+    Ok(connection.query_row(
+        "SELECT receipt_public_key,run_id FROM metadata WHERE singleton=1",
+        [],
+        |row| Ok(RelayPin { key: row.get(0)?, run: row.get(1)? }),
+    )?)
+}
+
+fn verify_enrollment(pin: &RelayPin, mailbox: Id32, challenge: Id32, request: &Enrollment) -> RelayResult<()> {
+    request.roster.validate()?;
+    let input = nonce::enrollment_input(&request.roster, request.slot, pin, mailbox, challenge);
+    verify_member(&request.signer()?, &input, &request.signature)
+}
+
+fn verify_member(key: &Id32, input: &[u8], signature: &[u8; 64]) -> RelayResult<()> {
+    ed25519_dalek::VerifyingKey::from_bytes(key)
         .and_then(|key| {
-            key.verify_strict(
-                &nonce::claim_input_for_hash(who, pin, mailbox, cid, challenge, record_hash),
-                &ed25519_dalek::Signature::from_bytes(&proof.signature),
-            )
+            key.verify_strict(input, &ed25519_dalek::Signature::from_bytes(signature))
         })
-        .map_err(|_| RelayError::Capability)?;
-    Ok(accounting)
+        .map_err(|_| RelayError::Capability)
+}
+
+fn claimants_installed(connection: &Connection) -> RelayResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nonce_claimants')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether every signer of the roster is enrolled.
+fn roster_enrolled(connection: &Connection, mailbox: Id32, roster: &VaultRoster) -> RelayResult<bool> {
+    if !claimants_installed(connection)? {
+        return Ok(false);
+    }
+    let id = roster.id();
+    for (slot, key) in (1u16..).zip(&roster.keys) {
+        let found: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nonce_claimants WHERE mailbox=?1 AND vault=?2 AND slot=?3 AND signing_key=?4)",
+            params![mailbox.as_slice(), id.as_slice(), slot, key.as_slice()],
+            |r| r.get(0),
+        )?;
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Opens the mailbox's claim ledger for enrollment and returns the two ceilings on it.
+fn enrollable(tx: &Transaction<'_>, mailbox: Id32) -> RelayResult<(u64, u64)> {
+    if !permits_nonce_history(tx, mailbox)? {
+        return Err(RelayError::Capability);
+    }
+    let provisioned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailboxes')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !provisioned {
+        return Err(RelayError::Capability);
+    }
+    let limit: u64 = tx.query_row(
+        "SELECT byte_quota FROM mailboxes WHERE id=?1", [mailbox.as_slice()], |r| r.get(0),
+    ).optional()?.ok_or(RelayError::Capability)?;
+    let relay_limit: u64 = tx.query_row("SELECT total_bytes FROM metadata", [], |r| r.get(0))?;
+    tx.execute_batch(SCHEMA.split_once(NONCE_SCHEMA).ok_or(RelayError::StorageUnavailable)?.1)?;
+    Ok((limit, relay_limit))
+}
+
+fn enroll_claimant(
+    tx: &Transaction<'_>,
+    mailbox: Id32,
+    who: Claimant,
+    quota: u64,
+    (limit, relay_limit): (u64, u64),
+) -> RelayResult<()> {
+    if who.vault == [0; 32] || !(1..=MAX_MEMBERS).contains(&who.slot) || quota <= NONCE_ROW_BYTES
+        || ed25519_dalek::VerifyingKey::from_bytes(&who.key).map_or(true, |key| key.is_weak())
+    {
+        return Err(RelayError::MalformedRequest);
+    }
+    let prior: Option<(Vec<u8>, u64)> = tx.query_row(
+        "SELECT signing_key,quota FROM nonce_claimants WHERE mailbox=?1 AND vault=?2 AND slot=?3",
+        params![mailbox.as_slice(), who.vault.as_slice(), who.slot], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let prior_quota = match prior {
+        Some((key, old_quota)) if key == who.key && old_quota <= quota => old_quota,
+        Some(_) => return Err(RelayError::Conflict),
+        None => 0,
+    };
+    for (scope, limit) in [(Some(mailbox.as_slice()), limit), (None, relay_limit)] {
+        let reserved: u64 = tx.query_row(
+            "SELECT (SELECT coalesce(sum(quota),0) FROM nonce_claimants WHERE ?1 IS NULL OR mailbox=?1)
+                  + (SELECT coalesce(sum(length(wire)+?2),0) FROM nonce_uses WHERE ?1 IS NULL OR mailbox=?1)",
+            params![scope, NONCE_ROW_BYTES], |r| r.get(0),
+        )?;
+        reserved.checked_add(quota - prior_quota).filter(|n| *n <= limit)
+            .ok_or(RelayError::QuotaExhausted)?;
+    }
+    tx.execute(
+        "INSERT INTO nonce_claimants (mailbox,vault,slot,signing_key,quota,used_bytes)
+         VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT (mailbox,vault,slot) DO UPDATE SET quota=excluded.quota",
+        params![mailbox.as_slice(), who.vault.as_slice(), who.slot, who.key.as_slice(), quota],
+    )?;
+    Ok(())
 }
 
 fn configure(connection: &Connection) -> RelayResult<()> {
@@ -266,45 +374,111 @@ impl RelayStore {
         who: Claimant,
         quota: u64,
     ) -> RelayResult<()> {
-        if who.vault == [0; 32] || !(1..=MAX_MEMBERS).contains(&who.slot) || quota <= NONCE_ROW_BYTES
-            || ed25519_dalek::VerifyingKey::from_bytes(&who.key).map_or(true, |key| key.is_weak())
-        {
-            return Err(RelayError::MalformedRequest);
-        }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !permits_nonce_history(&tx, mailbox)? {
-            return Err(RelayError::Capability);
-        }
-        let limit: u64 = tx.query_row(
-            "SELECT byte_quota FROM mailboxes WHERE id=?1", [mailbox.as_slice()], |r| r.get(0),
-        ).optional()?.ok_or(RelayError::Capability)?;
-        let relay_limit: u64 = tx.query_row("SELECT total_bytes FROM metadata", [], |r| r.get(0))?;
-        tx.execute_batch(SCHEMA.split_once(NONCE_SCHEMA).ok_or(RelayError::StorageUnavailable)?.1)?;
-        let prior: Option<(Vec<u8>, u64)> = tx.query_row(
-            "SELECT signing_key,quota FROM nonce_claimants WHERE mailbox=?1 AND vault=?2 AND slot=?3",
-            params![mailbox.as_slice(), who.vault.as_slice(), who.slot], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        let prior_quota = match prior {
-            Some((key, old_quota)) if key == who.key && old_quota <= quota => old_quota,
-            Some(_) => return Err(RelayError::Conflict),
-            None => 0,
-        };
-        for (scope, limit) in [(Some(mailbox.as_slice()), limit), (None, relay_limit)] {
-            let reserved: u64 = tx.query_row(
-                "SELECT (SELECT coalesce(sum(quota),0) FROM nonce_claimants WHERE ?1 IS NULL OR mailbox=?1)
-                      + (SELECT coalesce(sum(length(wire)+?2),0) FROM nonce_uses WHERE ?1 IS NULL OR mailbox=?1)",
-                params![scope, NONCE_ROW_BYTES], |r| r.get(0),
-            )?;
-            reserved.checked_add(quota - prior_quota).filter(|n| *n <= limit)
-                .ok_or(RelayError::QuotaExhausted)?;
-        }
-        tx.execute(
-            "INSERT INTO nonce_claimants (mailbox,vault,slot,signing_key,quota,used_bytes)
-             VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT (mailbox,vault,slot) DO UPDATE SET quota=excluded.quota",
-            params![mailbox.as_slice(), who.vault.as_slice(), who.slot, who.key.as_slice(), quota],
-        )?;
+        let limits = enrollable(&tx, mailbox)?;
+        enroll_claimant(&tx, mailbox, who, quota, limits)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The operator's enrollment: every signer of the roster, or none, outside the open allowance.
+    pub fn enroll_nonce_roster(
+        &mut self,
+        mailbox: Id32,
+        roster: &VaultRoster,
+        quota: u64,
+    ) -> RelayResult<()> {
+        roster.validate()?;
+        let vault = roster.id();
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let limits = enrollable(&tx, mailbox)?;
+        for (slot, key) in (1..).zip(&roster.keys) {
+            enroll_claimant(&tx, mailbox, Claimant { vault, slot, key: *key }, quota, limits)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Checks a member's enrollment request and reports whether its vault is already enrolled.
+    pub(crate) fn authenticate_committed_enrollment(
+        root: &Path,
+        mailbox: Id32,
+        challenge: Id32,
+        request: &Enrollment,
+    ) -> RelayResult<bool> {
+        let connection = open_committed_readonly(&root.join("relay.sqlite3"))?;
+        let pin = committed_pin(&connection)?;
+        verify_enrollment(&pin, mailbox, challenge, request)?;
+        let provisioned: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailboxes')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !provisioned || !permits_nonce_history(&connection, mailbox)? {
+            return Err(RelayError::Capability);
+        }
+        let known: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=?1)", [mailbox.as_slice()], |r| r.get(0),
+        )?;
+        if !known {
+            return Err(RelayError::Capability);
+        }
+        roster_enrolled(&connection, mailbox, &request.roster)
+    }
+
+    /// A member's enrollment: every signer of its roster, or none, within the open allowance.
+    pub fn enroll_open(
+        &mut self,
+        mailbox: Id32,
+        challenge: Id32,
+        request: &Enrollment,
+        source: Option<&[u8]>,
+    ) -> RelayResult<(bool, Vec<u8>)> {
+        let pin = RelayPin { key: self.root.public_key, run: self.root.run_id };
+        verify_enrollment(&pin, mailbox, challenge, request)?;
+        let roster = &request.roster;
+        let vault = roster.id();
+        let source = source.map(|address| self.root.source_tag(address));
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let limits = enrollable(&tx, mailbox)?;
+        let created = !roster_enrolled(&tx, mailbox, roster)?;
+        if created {
+            let reserved = OPEN_SIGNER_QUOTA * roster.keys.len() as u64;
+            for (scope, limit) in [(Some(mailbox.as_slice()), limits.0), (None, limits.1)] {
+                let held: u64 = tx.query_row(
+                    "SELECT coalesce(sum(reserved),0) FROM nonce_open_enrollments WHERE ?1 IS NULL OR mailbox=?1",
+                    params![scope], |r| r.get(0),
+                )?;
+                held.checked_add(reserved).filter(|n| *n <= limit / OPEN_FRACTION)
+                    .ok_or(RelayError::QuotaExhausted)?;
+            }
+            if let Some(source) = &source {
+                let held: u64 = tx.query_row(
+                    "SELECT coalesce(sum(reserved),0) FROM nonce_open_enrollments WHERE source=?1",
+                    params![source.as_slice()], |r| r.get(0),
+                )?;
+                // Any caller may hold one vault, whatever its size.
+                let share = limits.0.min(limits.1) / OPEN_FRACTION / SOURCE_FRACTION;
+                if held != 0 && held.checked_add(reserved).is_none_or(|n| n > share) {
+                    return Err(RelayError::QuotaExhausted);
+                }
+            }
+            for (slot, key) in (1..).zip(&roster.keys) {
+                enroll_claimant(&tx, mailbox, Claimant { vault, slot, key: *key }, OPEN_SIGNER_QUOTA, limits)?;
+            }
+            tx.execute(
+                "INSERT INTO nonce_open_enrollments (mailbox,vault,source,reserved) VALUES (?1,?2,?3,?4)",
+                params![mailbox.as_slice(), vault.as_slice(), source.as_ref().map(|tag| tag.as_slice()), reserved],
+            )?;
+        }
+        let body = EnrollmentReceipt { pin, mailbox, vault, challenge, created }.encode()?;
+        let signature = self.root.sign_enrollment(&body)?;
+        let receipt = canonical::encode(&Value::Array(vec![
+            Value::Bytes(body),
+            Value::Bytes(signature.to_vec()),
+        ]))?;
+        tx.commit()?;
+        Ok((created, receipt))
     }
 
     pub(crate) fn authenticate_committed_nonce(
@@ -316,11 +490,7 @@ impl RelayStore {
         proof: &ClaimProof,
     ) -> RelayResult<()> {
         let connection = open_committed_readonly(&root.join("relay.sqlite3"))?;
-        let pin = connection.query_row(
-            "SELECT receipt_public_key,run_id FROM metadata WHERE singleton=1",
-            [],
-            |row| Ok(RelayPin { key: row.get(0)?, run: row.get(1)? }),
-        )?;
+        let pin = committed_pin(&connection)?;
         authenticate_nonce(&connection, &pin, mailbox, cid, challenge, record_hash, proof)?;
         Ok(())
     }
@@ -347,8 +517,9 @@ impl RelayStore {
             .query_row(
                 "SELECT record_hash,wire FROM nonce_uses WHERE mailbox=?1 AND cid=?2
                  UNION ALL
-                 SELECT record_hash,wire FROM nonce_claims WHERE mailbox=?1 AND cid=?2 AND vault=?3 AND slot=?4 LIMIT 1",
-                params![mailbox.as_slice(), cid.as_slice(), who.vault.as_slice(), who.slot],
+                 SELECT c.record_hash,c.wire FROM nonce_claims c JOIN nonce_claimants k USING (mailbox,vault,slot)
+                  WHERE c.mailbox=?1 AND c.cid=?2 AND k.signing_key=?3 LIMIT 1",
+                params![mailbox.as_slice(), cid.as_slice(), who.key.as_slice()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;

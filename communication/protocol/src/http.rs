@@ -169,6 +169,7 @@ pub enum ErrorCode {
     AdmissionLimit = 8,
     StorageUnavailable = 9,
     QuotaExhausted = 10,
+    NotEnrolled = 11,
 }
 impl TryFrom<u64> for ErrorCode {
     type Error = WireError;
@@ -184,6 +185,7 @@ impl TryFrom<u64> for ErrorCode {
             8 => Self::AdmissionLimit,
             9 => Self::StorageUnavailable,
             10 => Self::QuotaExhausted,
+            11 => Self::NotEnrolled,
             _ => return Err(WireError::Schema),
         })
     }
@@ -193,6 +195,7 @@ impl ErrorCode {
         match self {
             Self::MalformedRequest => 400,
             Self::InvalidCapability => 401,
+            Self::NotEnrolled => 403,
             Self::ObjectNotFound => 404,
             Self::Conflict | Self::CursorAhead => 409,
             Self::ObjectTooLarge => 413,

@@ -685,6 +685,16 @@ impl Signer {
         Ok(hex::encode(proof.to_bytes()))
     }
 
+    #[wasm_bindgen(js_name = nonceEnrollment)]
+    pub fn nonce_enrollment(&self, key: &str, run: &str, mailbox: &str, challenge: &str) -> Result<String, JsError> {
+        let request = (|| -> Result<_, String> {
+            let vs = self.vault.as_ref().ok_or("no active vault — call vaultOpen first")?;
+            let pins = (hex32(key)?, hex32(run)?, hex32(mailbox)?);
+            vs.signer.nonce_enrollment(pins, hex32(challenge)?).map_err(|e| e.to_string())
+        })().map_err(|e| JsError::new(&e))?;
+        Ok(hex::encode(request.to_bytes()))
+    }
+
     #[wasm_bindgen(js_name = nonceClaimed)]
     pub fn nonce_claimed(&self, cid_hex: &str, record_hex: &str) -> Result<(), JsError> {
         let cid = hex32(cid_hex).map_err(|e| JsError::new(&e))?;

@@ -195,7 +195,7 @@ use super::diagnostics::{Event, Kind};
 struct Diagnostics {
     sink: Option<extern "C" fn(*const std::ffi::c_char)>,
     last_error: Option<&'static str>,
-    failing: [bool; 2],
+    failing: [bool; 3],
 }
 
 impl Diagnostics {
@@ -211,7 +211,7 @@ impl Diagnostics {
     }
 }
 
-static DIAGNOSTICS: Mutex<Diagnostics> = Mutex::new(Diagnostics { sink: None, last_error: None, failing: [false; 2] });
+static DIAGNOSTICS: Mutex<Diagnostics> = Mutex::new(Diagnostics { sink: None, last_error: None, failing: [false; 3] });
 
 pub(crate) fn set_log_sink(sink: extern "C" fn(*const std::ffi::c_char)) {
     DIAGNOSTICS.lock().unwrap().sink = Some(sink);

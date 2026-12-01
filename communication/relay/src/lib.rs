@@ -15,6 +15,7 @@ pub enum RelayError {
     RateLimit,
     StorageUnavailable,
     QuotaExhausted,
+    NotEnrolled,
 }
 
 impl RelayError {
@@ -30,6 +31,7 @@ impl RelayError {
             Self::RateLimit => 8,
             Self::StorageUnavailable => 9,
             Self::QuotaExhausted => 10,
+            Self::NotEnrolled => 11,
         }
     }
 }

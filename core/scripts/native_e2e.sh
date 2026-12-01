@@ -73,14 +73,12 @@ say "services: frostd, two nonce-witness relays, coordinator"
 if nc -z 127.0.0.1 2744 2>/dev/null; then echo "frostd: reusing the one on :2744"; else bg frostd frostd --no-tls-very-insecure -p 2744; fi
 relay="$repo/communication/target/debug/loki-relay-server"
 [[ -x $relay ]] || cargo build --manifest-path "$repo/communication/Cargo.toml" --locked --bin loki-relay-server
-relay_pids=()
 for n in 1 2; do
   head -c 32 /dev/urandom >"$root/relay-$n.secret"; chmod 600 "$root/relay-$n.secret"
   "$relay" init --root "$root/relay-$n" --listen "127.0.0.1:$((39300+n))" --provision-capability-file "$root/relay-$n.secret" \
     --total-bytes 268435456 --mailbox-bytes 67108864 --mailbox-count 1024 >/dev/null
   cp "$root/relay-$n.secret" "$root/relay-$n/provision.secret"
-  bg "relay-$n" "$relay" serve --root "$root/relay-$n" --listen "127.0.0.1:$((39300+n))"
-  relay_pids+=("$!")
+  bg "relay-$n" "$relay" serve --root "$root/relay-$n" --listen "127.0.0.1:$((39300+n))" --open-enrollment direct
 done
 listening() { nc -z 127.0.0.1 "$1" 2>/dev/null; }
 wait_for 30 'witness relays did not start' listening 39302
@@ -90,10 +88,6 @@ echo "provisioning nonce witnesses (the first run compiles the tool for a few mi
     --relay-root "$root/relay-1" --relay-root "$root/relay-2" --out "$witnesses" --development-http ) >"$root/provision.log" 2>&1 \
   || fail "provisioning the nonce witnesses failed; see $root/provision.log"
 echo "nonce witnesses: $witnesses"
-kill "${relay_pids[@]}"
-for pid in "${relay_pids[@]}"; do wait "$pid"; done
-awk -v a="${relay_pids[0]}" -v b="${relay_pids[1]}" '$0 != a && $0 != b' "$root/pids" >"$root/pids.next"
-mv "$root/pids.next" "$root/pids"
 [[ -d $repo/web/wallet/node_modules ]] || ( cd "$repo/web/wallet" && { npm ci || npm ci --legacy-peer-deps; } )
 ( cd "$repo/web/wallet" && LOKI_REGISTRY="$root/registry.json" LOKI_DEV_FAUCET=1 \
     LOKI_SIGNUPS_PER_HOUR=16 LOKI_IP_PAIRING_PER_MINUTE=100 LOKI_IP_PAIRING_PER_DAY=1000 \
@@ -160,19 +154,6 @@ dkg_done() {
   done
 }
 wait_for 600 'the vault did not become active' dkg_done
-for n in 1 2; do
-  mailbox=$(jq -er --argjson i "$((n-1))" '.[$i].mailbox | map((. / 16 | floor), (. % 16)) |
-    map(. as $nibble | "0123456789abcdef"[$nibble:$nibble + 1]) | join("")' "$witnesses")
-  for i in 1 2 3; do
-    # --slot is the member's number in this vault (the creator is 1, member n joined with invite
-    # n), not its coordinator slot; the witness binds it to the member's signing key.
-    key=$(api "$i" GET /api/registration | jq -er '.signing_pubkey')
-    "$relay" enroll-nonce --root "$root/relay-$n" --mailbox "$mailbox" --vault "$vault" \
-      --slot "$i" --signing-key "$key" --quota-bytes 1048576 || fail "witness $n enrollment for member $i"
-  done
-  bg "relay-$n" "$relay" serve --root "$root/relay-$n" --listen "127.0.0.1:$((39300+n))"
-  wait_for 30 "witness $n did not restart after enrollment" listening "$((39300+n))"
-done
 address=$(api 1 GET "/api/address?vault=$vault" | jq -er .address)
 for n in 2 3; do [[ $(api "$n" GET "/api/address?vault=$vault" | jq -r .address) == "$address" ]] || fail "member $n shows another address"; done
 echo "vault $vault is active"

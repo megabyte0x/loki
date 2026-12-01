@@ -1389,7 +1389,7 @@ function VaultOverview({
   onBack: () => void;
 }) {
   const [address, setAddress] = useState<string | null>(null);
-  type Balance = ChainProvenance & { balance_zat: number };
+  type Balance = ChainProvenance & { balance_zat: number; witness_error?: string | null };
   const [balance, setBalance] = useState<Balance | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -1499,6 +1499,7 @@ function VaultOverview({
         <span className="ml-2 text-xl text-muted">TAZ</span>
       </div>
       {balance && <ProviderProvenance chain_trust={balance.chain_trust} />}
+      {balance?.witness_error && <div className="mb-4"><ErrMsg msg={balance.witness_error} /></div>}
 
       {!balance && !balanceErr && (
         <p role="status" className="glass mb-4 rounded-2xl p-4 text-sm text-muted">Loading balance…</p>

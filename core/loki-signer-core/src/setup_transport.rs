@@ -195,6 +195,7 @@ impl Identity {
         self.signing.sign(message.as_bytes()).to_bytes()
     }
 
+    /// `vault` is the confirmed roster's witness ID (`nonce::VaultRoster::id`).
     pub fn nonce_claim_proof(
         &self,
         vault: [u8; 32],
@@ -208,6 +209,19 @@ impl Identity {
         let claimant = Claimant { vault, slot: self.id, key: self.signing.verifying_key().to_bytes() };
         let signature = self.signing.sign(&nonce::claim_input(claimant, pin, mailbox, cid, challenge, record)).to_bytes();
         ClaimProof { claimant, signature }
+    }
+
+    /// Asks one witness to enroll every signer of `roster`, which must be the confirmed roster.
+    pub fn nonce_enrollment(
+        &self,
+        roster: loki_relay_protocol::nonce::VaultRoster,
+        pin: &loki_relay_protocol::types::RelayPin,
+        mailbox: [u8; 32],
+        challenge: [u8; 32],
+    ) -> loki_relay_protocol::nonce::Enrollment {
+        use loki_relay_protocol::nonce;
+        let input = nonce::enrollment_input(&roster, self.id, pin, mailbox, challenge);
+        nonce::Enrollment { roster, slot: self.id, signature: self.signing.sign(&input).to_bytes() }
     }
 
     pub fn relay_registration_proof(

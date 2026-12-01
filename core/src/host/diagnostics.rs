@@ -38,7 +38,7 @@ impl PairingRefusal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PaymentFailure { ApprovalTimeout, Refused, ShareDeadline, Other }
+pub(super) enum PaymentFailure { ApprovalTimeout, Refused, ShareDeadline, WitnessNotEnrolled, WitnessUnreachable, Other }
 
 pub(super) enum Event {
     Registered,
@@ -61,6 +61,8 @@ pub(super) enum Event {
     PairingRequested,
     PairingRefused(PairingRefusal),
     ChallengeRenewed,
+    WitnessesEnrolled,
+    WitnessEnrollmentFailed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,8 @@ impl Event {
                 PaymentFailure::ApprovalTimeout => "LokiSigner couldn’t complete the payment: approval timed out.",
                 PaymentFailure::Refused => "LokiSigner couldn’t complete the payment: the approval was refused.",
                 PaymentFailure::ShareDeadline => "LokiSigner couldn’t complete the payment: the signing round timed out waiting for members.",
+                PaymentFailure::WitnessNotEnrolled => "LokiSigner couldn’t complete the payment: a nonce witness hasn’t enrolled this vault’s signers.",
+                PaymentFailure::WitnessUnreachable => "LokiSigner couldn’t complete the payment: it couldn’t reach a nonce witness.",
                 PaymentFailure::Other => "LokiSigner couldn’t complete the payment. Check the wallet for details.",
             }, Kind::Error),
             Event::PaymentSigned => ("LokiSigner signed a payment.", Kind::Info),
@@ -117,6 +121,8 @@ impl Event {
                 PairingRefusal::Unreachable => "Pairing failed: LokiSigner couldn’t reach the coordinator.",
                 PairingRefusal::Other => "Pairing refused by the coordinator.",
             }, Kind::Error),
+            Event::WitnessesEnrolled => ("Both nonce witnesses enrolled a vault’s signers.", Kind::Recovered),
+            Event::WitnessEnrollmentFailed => ("LokiSigner couldn’t enroll a vault’s signers at both nonce witnesses. It will keep retrying.", Kind::Failing),
             Event::ChallengeRenewed => ("The pairing link expired before registration finished; LokiSigner asked the coordinator for a new one.", Kind::Info),
         }
     }
@@ -125,6 +131,7 @@ impl Event {
         match self {
             Event::RelayUnavailable | Event::RelayReachable => Some(0),
             Event::WalletSyncFailed | Event::WalletSynced => Some(1),
+            Event::WitnessEnrollmentFailed | Event::WitnessesEnrolled => Some(2),
             _ => None,
         }
     }

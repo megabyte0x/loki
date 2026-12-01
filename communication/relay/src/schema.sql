@@ -74,3 +74,15 @@ CREATE TABLE IF NOT EXISTS nonce_claims (
     PRIMARY KEY (mailbox, vault, slot, cid),
     FOREIGN KEY (mailbox, vault, slot) REFERENCES nonce_claimants(mailbox, vault, slot)
 ) STRICT, WITHOUT ROWID;
+
+-- Nonce claims are single-use per signing key, whatever roster they were made under.
+CREATE INDEX IF NOT EXISTS nonce_claims_cid ON nonce_claims (mailbox, cid);
+
+-- Vaults enrolled over HTTP. reserved is what they count for against the open allowance.
+CREATE TABLE IF NOT EXISTS nonce_open_enrollments (
+    mailbox BLOB NOT NULL REFERENCES mailboxes(id),
+    vault BLOB NOT NULL CHECK (length(vault) = 32),
+    source BLOB CHECK (source IS NULL OR length(source) = 32),
+    reserved INTEGER NOT NULL CHECK (reserved > 0),
+    PRIMARY KEY (mailbox, vault)
+) STRICT, WITHOUT ROWID;

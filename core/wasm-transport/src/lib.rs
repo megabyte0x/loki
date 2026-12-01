@@ -358,7 +358,7 @@ pub async fn claim_nonce(
     let (status, raw) = fetch_bounded(request, RECEIPT_CAP).await.map_err(|e| format!("nonce witness: {e}"))?;
     let status = status.as_u16();
     if status != 200 && status != 201 {
-        return Err(format!("nonce witness refused the claim ({status})"));
+        return Err(witness_refusal(status, &raw, "claim"));
     }
     let bad = || "nonce witness receipt does not verify".to_string();
     let Value::Array(parts) = canonical::decode(&raw, RECEIPT_CAP).map_err(|_| bad())? else {
@@ -386,6 +386,60 @@ pub async fn claim_nonce(
     key.verify_strict(&nonce::signature_input(body).map_err(|_| bad())?, &signature)
         .map_err(|_| bad())?;
     Ok(receipt.created)
+}
+
+/// Names a refusal the signer reports by its cause; anything else keeps only the status.
+fn witness_refusal(status: u16, raw: &[u8], what: &str) -> String {
+    use loki_relay_protocol::http::{decode_error, ErrorCode};
+    match decode_error(raw) {
+        Ok(code) if code.status() != status => format!("nonce witness refused the {what} ({status})"),
+        Ok(ErrorCode::NotEnrolled) => "nonce witness: not enrolled".into(),
+        Ok(ErrorCode::InvalidCapability | ErrorCode::MalformedRequest) if what == "enrollment" =>
+            "nonce witness: enrollment closed".into(),
+        Ok(ErrorCode::AdmissionLimit | ErrorCode::QuotaExhausted) if what == "enrollment" =>
+            "nonce witness: enrollment full".into(),
+        _ => format!("nonce witness refused the {what} ({status})"),
+    }
+}
+
+/// Enrolls every signer of a vault at one witness with a signed `nonce::Enrollment`.
+pub async fn enroll_vault(
+    route: &NonceWitnessRoute,
+    challenge: [u8; 32],
+    request: &[u8],
+) -> Result<bool, String> {
+    use loki_relay_protocol::{nonce, types::RelayPin};
+    let endpoint = relay_base_url(&route.endpoint)?;
+    let vault = nonce::Enrollment::from_bytes(request).map_err(|_| "nonce witness enrollment")?.roster.id();
+    let url = format!(
+        "{endpoint}/v1/mailboxes/{}/nonce-vaults/{}",
+        hex::encode(route.mailbox),
+        hex::encode(vault)
+    );
+    let request = relay_client()?
+        .put(url)
+        .header("content-type", "application/octet-stream")
+        .header("x-loki-challenge", hex::encode(challenge))
+        .body(request.to_vec());
+    let (status, raw) = fetch_bounded(request, RECEIPT_CAP).await.map_err(|e| format!("nonce witness: {e}"))?;
+    let status = status.as_u16();
+    if status != 200 && status != 201 {
+        return Err(witness_refusal(status, &raw, "enrollment"));
+    }
+    let bad = || "nonce witness enrollment receipt does not verify".to_string();
+    let (input, signature) = nonce::EnrollmentReceipt {
+        pin: RelayPin { key: route.key, run: route.run },
+        mailbox: route.mailbox,
+        vault,
+        challenge,
+        created: status == 201,
+    }
+    .expect(&raw)
+    .map_err(|_| bad())?;
+    ed25519_dalek::VerifyingKey::from_bytes(&route.key)
+        .and_then(|key| key.verify_strict(&input, &ed25519_dalek::Signature::from_bytes(&signature)))
+        .map_err(|_| bad())?;
+    Ok(status == 201)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -427,6 +481,28 @@ mod wasm_api {
         let mut proof = [0; nonce::CLAIM_PROOF_LEN];
         hex::decode_to_slice(proof_hex, &mut proof).map_err(je)?;
         claim_nonce(&route, hex32(&cid_hex)?, &record, hex32(&challenge_hex)?, proof).await.map_err(je)
+    }
+
+    #[wasm_bindgen(js_name = enrollVault)]
+    pub async fn enroll_vault_js(
+        endpoint: String,
+        key_hex: String,
+        run_hex: String,
+        mailbox_hex: String,
+        challenge_hex: String,
+        request_hex: String,
+    ) -> Result<bool, JsError> {
+        let route = NonceWitnessRoute {
+            endpoint,
+            key: hex32(&key_hex)?,
+            run: hex32(&run_hex)?,
+            mailbox: hex32(&mailbox_hex)?,
+        };
+        if request_hex.len() > 2 * nonce::MAX_ENROLLMENT {
+            return Err(JsError::new("nonce witness enrollment size"));
+        }
+        let request = hex::decode(request_hex).map_err(je)?;
+        enroll_vault(&route, hex32(&challenge_hex)?, &request).await.map_err(je)
     }
 
     #[wasm_bindgen]

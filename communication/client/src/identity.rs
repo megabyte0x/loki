@@ -35,6 +35,7 @@ impl CommIdentity {
         }
     }
 
+    /// `vault` is the confirmed roster's witness ID (`nonce::VaultRoster::id`).
     pub fn nonce_claim_proof(
         &self,
         vault: [u8; 32],
